@@ -259,8 +259,12 @@ final class LocalSourceCopyTests: XCTestCase {
         XCTAssertEqual(script.calls, 5)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
         let failing = ReadScript { call in call == 2 ? EIO : 0 }
-        XCTAssertThrowsError(try retryCopy(hooks(failing), expected: try identity()))
-        XCTAssertEqual(failing.calls, 2)
+        let recovered = try retryCopy(hooks(failing), expected: try identity())
+        XCTAssertTrue(recovered.retried)
+        XCTAssertEqual(recovered.copiedBytes, Int64(payload.count))
+        XCTAssertEqual(recovered.sha256, sha(payload))
+        XCTAssertEqual(try Data(contentsOf: destURL), payload)
+        XCTAssertEqual(failing.calls, 7) // 2 (EIO on 2nd) + 5 for the full second attempt from zero
     }
 
     func testNonZeroOrFailedSeekStopsBeforeAnyCopy() throws {

@@ -3,12 +3,22 @@ import Darwin
 import Foundation
 
 /// Copies the already locked source descriptor (via `dup`, never a re-open) into the private workspace while hashing.
-/// Only EINTR on `read` is retried: at most `maxReadInterruptRetries` times, on the same descriptor at the same offset.
+/// Within `copy`, only EINTR on `read` is retried: at most `maxReadInterruptRetries` times, on the same descriptor at the same offset.
 /// Every other errno fails at once, naming the phase, errno and copied offset. Nothing is written, hashed or counted for a
-/// read that did not return bytes.
+/// read that did not return bytes. `copyRetryingSizeMismatch` may restart the whole copy once for the transient read errnos
+/// (EIO, ETIMEDOUT, EAGAIN, ECONNRESET); writes are never retried.
 enum LocalSourceCopier {
     static let maxReadInterruptRetries = 3
     static let defaultChunkSize = 512 * 1024
+
+    /// Transient source-read failures worth one restart-from-zero attempt. Writes and every other read errno are never retried.
+    private static let transientReadErrorCodes: Set<Int32> = [EIO, ETIMEDOUT, EAGAIN, ECONNRESET]
+    /// Marks the read-phase NSError thrown for a transient errno so the outer copy can recognise it without retrying writes.
+    private static let transientReadErrorMarkerKey = "com.nasfinder.localsourcecopier.transientReadError"
+    /// A WebDAV cache can keep filling after a short read. Limit idle time as well as total wait.
+    private static let maxIdleSizePollSeconds = 10.0
+    private static let maxTransientSizePollSeconds = 120.0
+    private static let transientSizePollIntervalSeconds = 0.5
 
     /// Injection seam; the defaults are the real syscalls.
     struct Hooks {
@@ -16,11 +26,86 @@ enum LocalSourceCopier {
         var write: (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
     }
 
-    /// One bounded recovery for a transient byte-count discrepancy (e.g. WebDAV returning more/fewer bytes than the file size).
-    /// Only when the copy was cancelled-free, error-free, the locked descriptor still has the SAME dev/inode/size as `expected`
-    /// and the copied byte count differs from `fileSize`: the own partial copy is deleted and the SAME descriptor is copied once more
-    /// from offset 0 (fresh hash, offset and progress). The second result is returned as is; the caller still requires an exact
-    /// byte count and the unchanged identity checks. No trimming, padding or size acceptance happens here.
+    private static func isTransientReadError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.userInfo[transientReadErrorMarkerKey] != nil
+    }
+
+    private static func markTransientReadError(_ error: NSError) -> NSError {
+        var userInfo = error.userInfo
+        userInfo[transientReadErrorMarkerKey] = true
+        return NSError(domain: error.domain, code: error.code, userInfo: userInfo)
+    }
+
+    /// A cancellable, interrupted-sleep-tolerant pause. Cancellation is checked before and after every chunk.
+    private static func cancellableSleep(_ interval: TimeInterval) throws {
+        var remaining = UInt64(max(0, interval) * 1_000_000_000)
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let chunk = min(remaining, UInt64(100_000_000))
+            var request = timespec(tv_sec: 0, tv_nsec: Int(chunk))
+            var unsleptRequest = request
+            let status = nanosleep(&request, &unsleptRequest)
+            if status != 0 {
+                let err = errno
+                if err == EINTR {
+                    // nanosleep reports the unslept remainder; resume from that instead of overshooting.
+                    let unslept = UInt64(max(0, unsleptRequest.tv_sec)) * 1_000_000_000 + UInt64(max(0, unsleptRequest.tv_nsec))
+                    remaining = min(remaining, unslept)
+                    continue
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "원본 크기 대기 중 대기 실패 (errno \(err))"])
+            }
+            remaining -= chunk
+        }
+        try Task.checkCancellation()
+    }
+
+    /// Waits while the locked source has the same dev/inode but a temporarily smaller size.
+    /// Returns nil when the identity changes, the size overshoots, or either deadline expires.
+    private static func waitForSourceSize(
+        sourceFD: Int32,
+        starting: LocalFileIdentity,
+        expected: LocalFileIdentity,
+        inspect: (Int32) throws -> LocalFileIdentity,
+        onProgress: (Double, String) -> Void
+    ) throws -> LocalFileIdentity? {
+        var current = starting
+        guard current.device == expected.device, current.inode == expected.inode else { return nil }
+        if current.size == expected.size { return current }
+        guard current.size < expected.size else { return nil }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = start + maxTransientSizePollSeconds
+        var idleDeadline = start + maxIdleSizePollSeconds
+        var highWater = current.size
+        onProgress(0, "원본 크기 확인 중 · NAS 응답 대기")
+        while current.size < expected.size {
+            try Task.checkCancellation()
+            let remaining = min(idleDeadline, deadline) - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            try cancellableSleep(min(transientSizePollIntervalSeconds, remaining))
+            try Task.checkCancellation()
+            let next = try inspect(sourceFD)
+            guard next.device == expected.device, next.inode == expected.inode else { return nil }
+            if next.size > highWater {
+                highWater = next.size
+                idleDeadline = ProcessInfo.processInfo.systemUptime + maxIdleSizePollSeconds
+                onProgress(0, "원본 크기 확인 중 · NAS 응답 대기")
+            }
+            current = next
+        }
+        guard current.size == expected.size else { return nil }
+        return current
+    }
+
+    /// One bounded recovery for transient source-read failures and for a transient byte-count discrepancy (e.g. WebDAV
+    /// returning more/fewer bytes than the file size). A transient read error gets at most one restart from offset 0 after the
+    /// locked descriptor is confirmed unchanged; a size discrepancy restarts the copy once after that same confirmation.
+    /// A temporarily smaller source size is polled (same dev/inode, cancellable short sleeps) for at most 10 seconds without growth or 120 seconds total before
+    /// the restart. Changed identity or a size that never matches `expected` is never accepted. The second result is returned
+    /// as is; the caller still requires an exact byte count and the unchanged identity checks. No trimming, padding or size
+    /// acceptance happens here.
     static func copyRetryingSizeMismatch(
         sourceFD: Int32,
         to destURL: URL,
@@ -31,15 +116,46 @@ enum LocalSourceCopier {
         hooks: Hooks = Hooks(),
         onProgress: (Double, String) -> Void
     ) throws -> (sha256: String, copiedBytes: Int64, retried: Bool) {
-        let first = try copy(sourceFD: sourceFD, to: destURL, fileSize: fileSize, chunkSize: chunkSize, hooks: hooks, onProgress: onProgress)
-        guard first.copiedBytes != fileSize else { return (first.sha256, first.copiedBytes, false) }
+        var transientReadRetryUsed = false
+
+        // Runs one copy; a transient read error gets exactly one restart from zero after the identity is confirmed.
+        func copyAllowingTransientReadRetry() throws -> (sha256: String, copiedBytes: Int64) {
+            do {
+                return try copy(sourceFD: sourceFD, to: destURL, fileSize: fileSize, chunkSize: chunkSize, hooks: hooks, onProgress: onProgress)
+            } catch {
+                guard !transientReadRetryUsed, LocalSourceCopier.isTransientReadError(error) else { throw error }
+                try Task.checkCancellation()
+                let observed = try inspect(sourceFD)
+                guard let settled = try waitForSourceSize(sourceFD: sourceFD, starting: observed, expected: expected,
+                                                         inspect: inspect, onProgress: onProgress),
+                      settled.isSameFile(as: expected) else { throw error }
+                // Own workspace partial only (the copy is read-only 0400 and was created by this attempt); never touches the source.
+                try withFileErrorPhase("원본 복사 재시도 준비") {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                transientReadRetryUsed = true
+                return try copy(sourceFD: sourceFD, to: destURL, fileSize: fileSize, chunkSize: chunkSize, hooks: hooks, onProgress: onProgress)
+            }
+        }
+
+        let first = try copyAllowingTransientReadRetry()
+        guard first.copiedBytes != fileSize else { return (first.sha256, first.copiedBytes, transientReadRetryUsed) }
         try Task.checkCancellation()
-        guard try inspect(sourceFD).isSameFile(as: expected) else { return (first.sha256, first.copiedBytes, false) }
+
+        var inspected = try inspect(sourceFD)
+        if inspected.size != expected.size {
+            guard let settled = try waitForSourceSize(sourceFD: sourceFD, starting: inspected, expected: expected, inspect: inspect, onProgress: onProgress) else {
+                return (first.sha256, first.copiedBytes, transientReadRetryUsed)
+            }
+            inspected = settled
+        }
+        // A changed identity or a size that never reaches the expected value is never accepted; return the first result.
+        guard inspected.isSameFile(as: expected) else { return (first.sha256, first.copiedBytes, transientReadRetryUsed) }
         // Own workspace partial only (the copy is read-only 0400 and was created by this attempt); never touches the source.
         try withFileErrorPhase("원본 복사 크기 불일치 재시도 준비") {
             try FileManager.default.removeItem(at: destURL)
         }
-        let second = try copy(sourceFD: sourceFD, to: destURL, fileSize: fileSize, chunkSize: chunkSize, hooks: hooks, onProgress: onProgress)
+        let second = try copyAllowingTransientReadRetry()
         return (second.sha256, second.copiedBytes, true)
     }
 
@@ -94,10 +210,12 @@ enum LocalSourceCopier {
                 let err = errno
                 let phase = "원본 복사 읽기 (offset \(copied)/\(fileSize))"
                 guard err == EINTR else {
-                    throw fileErrorAddingPhase(
+                    let error = fileErrorAddingPhase(
                         NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "원본 복사 읽기 실패 (errno \(err))"]),
                         phase: phase
-                    )
+                    ) as NSError
+                    guard transientReadErrorCodes.contains(err) else { throw error }
+                    throw markTransientReadError(error)
                 }
                 if retries >= maxReadInterruptRetries {
                     throw fileErrorAddingPhase(

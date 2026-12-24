@@ -912,8 +912,13 @@ final class LocalConversionCoordinator: ObservableObject {
     @Published private(set) var isSearching: Bool = false
     @Published private(set) var statusMessage: String = "대기 중"
     @Published private(set) var activeAttemptCount: Int = 0
+    /// Wall-clock start of the run currently displaying counters (or the most recent one). UI timing only.
+    @Published private(set) var runStartedAt: Date? = nil
+    /// Last moment a counter, stage, progress value, or discovery step changed; drives the quiet-period hint.
+    @Published private(set) var lastActivityAt: Date? = nil
     @Published private(set) var recoveryNotice: String? = nil
     @Published private(set) var isRecovering: Bool = false
+    private(set) var recoveryStartedAt = Date()
     /// Per-item reasons and real folder I/O errors of the last cleanup/retry; stays visible until the next run.
     @Published private(set) var recoveryDetails: [String] = []
     /// Sticky notice about reading the saved history file (corrupt / unreadable / rejected records).
@@ -932,12 +937,78 @@ final class LocalConversionCoordinator: ObservableObject {
     var knownTotalCount: Int? {
         if isTargetedRetry { return targetedTotal }
         let ready = folders.filter { $0.status.isReady }
-        guard !ready.isEmpty, inFlightPulls == 0, pendingCandidates.isEmpty, priorityFeed == nil,
+        guard !ready.isEmpty, ready.count == folders.count, inFlightPulls == 0, priorityFeed == nil, feedError == nil,
               ready.allSatisfy({ folder in
                   guard let cursor = folderCursors[folder.id] else { return false }
                   return cursor.isExhausted && cursor.lastError == nil
               }) else { return nil }
-        return counters.discoveredCount
+        return foundCount
+    }
+
+    var foundCount: Int { counters.discoveredCount + pendingCandidates.count + scanQueue.count }
+
+    var scanSummary: String {
+        let cursors = Array(folderCursors.values)
+        let done = cursors.filter { $0.isExhausted && $0.lastError == nil }.count
+        let entries = cursors.reduce(0) { $0 + $1.progress.entries }
+        let incomplete = folders.count - done - scanning.count
+        var text = "폴더 \(done)/\(folders.count)개 확인 · 항목 \(entries)개 읽음"
+        if let feed = priorityFeed {
+            text += " · 이전 기록 \(feed.queue.count + (feed.inFlight ? 1 : 0))개 남음"
+        } else if feedError != nil { text += " · 이전 기록 일부 미확인" }
+        if incomplete > 0 { text += " · 미확인 \(incomplete)개" }
+        if let delayed = cursors.first(where: { scanning.contains($0.folderID) && Date().timeIntervalSince($0.progress.lastRead) >= 30 }) {
+            text += " · 응답 지연 \(delayed.rootURL.lastPathComponent)"
+        }
+        return text
+    }
+
+    /// Elapsed wall-clock seconds of the current (or most recent) run.
+    var elapsedSeconds: TimeInterval? {
+        guard let runStartedAt else { return nil }
+        return max(0, Date().timeIntervalSince(runStartedAt))
+    }
+
+    /// Seconds elapsed since the last visible change (a stage, progress value, counter, or discovery step).
+    var secondsSinceActivity: Double? {
+        guard let lastActivityAt else { return nil }
+        return max(0, Date().timeIntervalSince(lastActivityAt))
+    }
+
+    /// Average wall-clock seconds per handled item. This is a throughput estimate, not a per-file promise.
+    var averageSecondsPerHandledItem: Double? {
+        guard let started = runStartedAt, counters.handledCount > 0 else { return nil }
+        let elapsed = Date().timeIntervalSince(started)
+        guard elapsed >= 1 else { return nil }
+        return elapsed / Double(counters.handledCount)
+    }
+
+    /// Remaining seconds projected from the average throughput; nil whenever the total or the sample is unavailable.
+    var estimatedRemainingSeconds: Double? {
+        guard isRunning else { return nil }
+        let total = knownTotalCount ?? foundCount
+        let remaining = total - counters.handledCount
+        guard remaining > 0, !isPaused else { return nil }
+        guard let average = averageSecondsPerHandledItem else { return nil }
+        return average * Double(remaining)
+    }
+
+    /// Explains why `estimatedRemainingSeconds` is nil. nil means a numeric estimate is available or the run is finished.
+    var remainingEstimateUnavailableReason: String? {
+        guard isRunning || isPaused else { return nil }
+        if isPaused { return "일시정지 중에는 예상 잔여 시간을 계산하지 않습니다." }
+        guard let total = knownTotalCount, total > 0 else {
+            return estimatedRemainingSeconds == nil ? "전체 집계 중 · 처리할 영상과 처리 속도가 확인되면 예상 시간을 표시합니다." : nil
+        }
+        let remaining = total - counters.handledCount
+        guard remaining > 0 else { return nil }
+        guard counters.handledCount > 0 else {
+            return "아직 처리 완료된 항목이 없어 처리 속도를 계산할 수 없습니다."
+        }
+        guard averageSecondsPerHandledItem != nil else {
+            return "측정 구간이 너무 짧아 처리 속도를 계산할 수 없습니다."
+        }
+        return nil
     }
 
     var onRouteToNAS: ((URL) -> Void)?
@@ -954,7 +1025,12 @@ final class LocalConversionCoordinator: ObservableObject {
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var activeItemFolders: [UUID: UUID] = [:]
     private var activeEngineRefs: [UUID: String] = [:]
-    private var inFlightPulls: Int = 0
+    private var scanning: Set<UUID> = []
+    private var inFlightPulls: Int { scanning.count }
+    private var scanQueue: ArraySlice<LocalDiscoveredFile> = []
+    private var queuedPaths: Set<String> = []
+    private var queuedIDs: Set<LocalFileIdentity> = []
+    private var scanWatch: Task<Void, Never>?
     private var pendingCandidates: [LocalDiscoveredFile] = []
     private var currentRunGeneration: Int = 0
     private var failedIdentitiesInPass: Set<LocalFileIdentity> = []
@@ -966,6 +1042,7 @@ final class LocalConversionCoordinator: ObservableObject {
     /// Remaining incremental inspections (priority retries, then known published-MP4 resumes) of the unified start. It counts as
     /// pending work: the run cannot finish while it exists.
     private var priorityFeed: PriorityFeed?
+    private var feedError: String?
     /// Finite retry of an explicit candidate list: never pulls from folder cursors.
     private var isTargetedRetry = false
     private var targetedTotal = 0
@@ -998,56 +1075,61 @@ final class LocalConversionCoordinator: ObservableObject {
 
     // MARK: - Folder Management
 
+    private(set) var connectionCheckStarted = Date()
+
     func loadRememberedFolders() {
-        let records = LocalRememberedFolderStore.loadRecords()
-        var updatedRecords: [LocalRememberedFolderRecord] = []
+        for record in LocalRememberedFolderStore.loadRecords() {
+            let id = record.id
+            folderGenerations[id] = 1
+            // Do not stat the saved path or resolve a remote bookmark on the UI thread.
+            folders.append(LocalFolderItem(id: id, url: URL(fileURLWithPath: record.lastPath, isDirectory: true),
+                addedDate: record.addedDate, status: .volumeMetadataUnavailable("저장된 폴더 연결 중…")))
+            restoreFolder(record)
+        }
+    }
 
-        for record in records {
-            let (resolvedURL, scopeStarted, refreshedBookmark) = LocalRememberedFolderStore.resolveRecord(record)
-            guard let url = resolvedURL else { continue }
-
-            var updated = record
-            if let refreshedBookmark {
-                updated.bookmark = refreshedBookmark
-            }
-            updatedRecords.append(updated)
-
-            let folderID = record.id
-            folderGenerations[folderID] = 1
-
-            let initialItem = LocalFolderItem(
-                id: folderID,
-                url: url,
-                addedDate: record.addedDate,
-                status: .volumeMetadataUnavailable("상태 확인 중..."),
-                isScopeStarted: scopeStarted
-            )
-            folders.append(initialItem)
-            folderCursors[folderID] = LocalIncrementalFolderCursor(folderID: folderID, rootURL: url)
-
-            // Bounded async inspection off MainActor (does not enumerate folder)
-            Task { [weak self] in
-                let status = await LocalVolumeDetector.inspectVolume(at: url)
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    if let idx = self.folders.firstIndex(where: { $0.id == folderID }) {
-                        self.folders[idx].status = status
+    private func restoreFolder(_ record: LocalRememberedFolderRecord) {
+        let id = record.id
+        let generation = folderGenerations[id] ?? 1
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let resolved = LocalRememberedFolderStore.resolveRecord(record)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.folderGenerations[id] == generation,
+                      let index = self.folders.firstIndex(where: { $0.id == id }) else {
+                    if resolved.scopeStarted { resolved.url?.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                guard let url = resolved.url else {
+                    self.folders[index].status = .volumeMetadataUnavailable("연결 실패 · 새로고침으로 재시도")
+                    return
+                }
+                if let refreshed = resolved.refreshedBookmark {
+                    var current = LocalRememberedFolderStore.loadRecords()
+                    if let i = current.firstIndex(where: { $0.id == id }) {
+                        current[i].bookmark = refreshed
+                        current[i].lastPath = url.path
+                        LocalRememberedFolderStore.saveRecords(current)
                     }
+                }
+                self.folders[index] = LocalFolderItem(id: id, url: url, addedDate: record.addedDate,
+                    status: .volumeMetadataUnavailable("폴더 접근 확인 중…"), isScopeStarted: resolved.scopeStarted)
+                self.folderCursors[id] = LocalIncrementalFolderCursor(folderID: id, rootURL: url)
+                Task { [weak self] in
+                    let status = await LocalVolumeDetector.inspectVolume(at: url)
+                    guard let self, self.folderGenerations[id] == generation,
+                          let index = self.folders.firstIndex(where: { $0.id == id }) else { return }
                     if status.isReady {
-                        self.openPinOnly(folderID: folderID, url: url, generation: self.folderGenerations[folderID] ?? 1)
+                        self.openPinOnly(folderID: id, url: url, generation: generation)
                     } else {
+                        self.folders[index].status = status
                         switch status {
-                        case .requiresSharedCoordination, .notLocalVolume:
-                            self.onRouteToNAS?(url)
-                        default:
-                            break
+                        case .requiresSharedCoordination, .notLocalVolume: self.onRouteToNAS?(url)
+                        default: break
                         }
                     }
                 }
             }
         }
-
-        LocalRememberedFolderStore.saveRecords(updatedRecords)
     }
 
     func addFolder(url: URL) {
@@ -1056,6 +1138,7 @@ final class LocalConversionCoordinator: ObservableObject {
             return
         }
 
+        connectionCheckStarted = Date()
         let folderID = UUID()
         let bookmark = LocalRememberedFolderStore.createBookmark(for: standardized)
         let scopeStarted = standardized.startAccessingSecurityScopedResource()
@@ -1103,6 +1186,11 @@ final class LocalConversionCoordinator: ObservableObject {
     private func openPinOnly(folderID: UUID, url: URL, generation: Int) {
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let pin = try? NASPinnedRoot.openBlocking(rootPath: url.path, folderID: folderID, connection: generation) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.folderGenerations[folderID] == generation,
+                          let i = self.folders.firstIndex(where: { $0.id == folderID }) else { return }
+                    self.folders[i].status = .volumeMetadataUnavailable("연결 실패 · 새로고침으로 재시도")
+                }
                 return
             }
             await MainActor.run { [weak self] in
@@ -1112,6 +1200,9 @@ final class LocalConversionCoordinator: ObservableObject {
                 }
                 self.folderPins[folderID]?.close()
                 self.folderPins[folderID] = pin
+                if let i = self.folders.firstIndex(where: { $0.id == folderID }) {
+                    self.folders[i].status = .localReady
+                }
 
                 if self.isRunning && !self.isPaused {
                     self.scheduleWork()
@@ -1131,7 +1222,15 @@ final class LocalConversionCoordinator: ObservableObject {
         // Increment generation and remove cursor
         let newGen = (folderGenerations[id] ?? 0) + 1
         folderGenerations[id] = newGen
-        folderCursors.removeValue(forKey: id)
+        folderCursors.removeValue(forKey: id)?.cancel()
+        scanning.remove(id)
+        isSearching = !scanning.isEmpty
+        scanQueue = scanQueue.filter { $0.folderID != id }[...]
+        queuedPaths = Set(scanQueue.map { Self.pathKey(folderID: $0.folderID, components: $0.relativeComponents) })
+        queuedIDs = Set(scanQueue.map(\.identity))
+        let previous = pendingCandidates.count
+        pendingCandidates.removeAll { $0.folderID == id }
+        if isTargetedRetry { targetedTotal -= previous - pendingCandidates.count }
 
         var records = LocalRememberedFolderStore.loadRecords()
         records.removeAll(where: { $0.id == id })
@@ -1163,6 +1262,7 @@ final class LocalConversionCoordinator: ObservableObject {
         }
 
         updateQueueSummary()
+        if isRunning { scheduleWork() }
     }
 
     func refreshFolders() {
@@ -1170,8 +1270,21 @@ final class LocalConversionCoordinator: ObservableObject {
             statusMessage = "정리·다시 시도 중에는 새로고침할 수 없습니다."
             return
         }
+        connectionCheckStarted = Date()
+        let records = LocalRememberedFolderStore.loadRecords()
         for folder in folders {
-            folderCursors[folder.id]?.reset()
+            if !folder.status.isReady, let record = records.first(where: { $0.id == folder.id }) {
+                folderGenerations[folder.id, default: 1] += 1
+                if folder.isScopeStarted {
+                    folder.url.stopAccessingSecurityScopedResource()
+                    if let index = folders.firstIndex(where: { $0.id == folder.id }) { folders[index].isScopeStarted = false }
+                }
+                restoreFolder(record)
+                continue
+            }
+            folderCursors[folder.id]?.cancel()
+            scanning.remove(folder.id)
+            folderCursors[folder.id] = LocalIncrementalFolderCursor(folderID: folder.id, rootURL: folder.url)
             if folder.status.isReady, folderPins[folder.id] == nil {
                 openPinOnly(folderID: folder.id, url: folder.url, generation: folderGenerations[folder.id] ?? 1)
             }
@@ -1230,7 +1343,13 @@ final class LocalConversionCoordinator: ObservableObject {
         }
         isTargetedRetry = false
         targetedTotal = 0
-        inFlightPulls = 0
+        scanWatch?.cancel()
+        scanWatch = nil
+        for cursor in folderCursors.values { cursor.cancel() }
+        scanning.removeAll()
+        scanQueue.removeAll()
+        queuedIDs.removeAll()
+        queuedPaths.removeAll()
         isRunning = false
         isPaused = false
         isSearching = false
@@ -1428,12 +1547,14 @@ final class LocalConversionCoordinator: ObservableObject {
         let recoveryScope: [UUID: Set<[String]>]? = includeAllRemaining ? Self.recoveryDirectories(from: locations, folders: readyFolders) : nil
 
         isRecovering = true
+        recoveryStartedAt = Date()
         recoveryNotice = nil
         recoveryDetails = []
         statusMessage = includeAllRemaining ? "준비 중: 중단된 작업 표시 정리 중..." : "중단된 작업 표시 정리 중..."
 
         Task { [weak self] in
             let recovery = await LocalConversionRecovery.performRecovery(folders: readyFolders, pins: finalPins, onlyDirectories: recoveryScope)
+            self?.statusMessage = "전체 탐색 전 · 이전 작업 기록 확인 중"
 
             var inspection = LocalRetryInspection()
             var feedItems: [PriorityFeedItem] = []
@@ -1451,13 +1572,8 @@ final class LocalConversionCoordinator: ObservableObject {
                     inspection.notes += known.notes
                 }
             } else if includeAllRemaining, recovery.blockedReason == nil {
-                // Unified start: only up to the FIRST safe priority candidate is inspected before the run starts. The rest of the
-                // priority targets and every known published-MP4 resume are fed one at a time while the run is already encoding.
-                let first = await Task.detached(priority: .userInitiated) {
-                    Self.inspectUntilFirstCandidate(targets: priorityTargets, folders: readyFolders, pins: finalPins)
-                }.value
-                inspection = first.inspection
-                feedItems = Self.priorityFeedItems(remainingPriority: first.remaining, resumeTargets: resumeTargets)
+                // Never hold up all roots while inspecting a previously failed WebDAV file.
+                feedItems = Self.priorityFeedItems(remainingPriority: priorityTargets, resumeTargets: resumeTargets)
             }
             guard let self else {
                 for pin in finalPins.values { pin.close() }
@@ -1491,6 +1607,7 @@ final class LocalConversionCoordinator: ObservableObject {
         let pins: [UUID: NASPinnedRoot]
         var generation: Int
         var inFlight = false
+        var inspectionStarted = Date()
         func closePins() { for pin in pins.values { pin.close() } }
     }
 
@@ -1544,7 +1661,10 @@ final class LocalConversionCoordinator: ObservableObject {
             failed: failedIdentitiesInPass,
             failedPaths: processedPathsInPass,
             pending: pendingCandidates
-        )
+        ).filter {
+            !queuedIDs.contains($0.identity) &&
+            !queuedPaths.contains(Self.pathKey(folderID: $0.folderID, components: $0.relativeComponents))
+        }
     }
 
     nonisolated static func inspectFeedItem(_ item: PriorityFeedItem, folders: [LocalFolderItem], pins: [UUID: NASPinnedRoot]) -> LocalRetryInspection {
@@ -1565,7 +1685,7 @@ final class LocalConversionCoordinator: ObservableObject {
         }
     }
 
-    /// One inspection at a time, and only while the pending queue is below the prefetch bound (same bound as the paused prefetch).
+    /// One priority inspection at a time, independent of the number of active encoders.
     private func pumpPriorityFeed() {
         guard var feed = priorityFeed else { return }
         guard feed.generation == currentRunGeneration, isRunning else {
@@ -1580,9 +1700,10 @@ final class LocalConversionCoordinator: ObservableObject {
             priorityFeed = nil
             return
         }
-        guard pendingCandidates.count < 4 else { return }
+
         let item = feed.queue.removeFirst()
         feed.inFlight = true
+        feed.inspectionStarted = Date()
         priorityFeed = feed
         let folders = feed.folders, pins = feed.pins, generation = feed.generation
         Task { [weak self] in
@@ -1605,9 +1726,14 @@ final class LocalConversionCoordinator: ObservableObject {
             return
         }
         feed.inFlight = false
+        if let error = one.errors.first { feedError = error }
         priorityFeed = feed
         recoveryDetails += one.errors.map { "[폴더 오류] \($0)" } + one.notes.map { "[건너뜀] \($0)" }
-        pendingCandidates.append(contentsOf: admitDiscovered(one.candidates))
+        for next in admitDiscovered(one.candidates.filter({ folderCursors[$0.folderID] != nil })) {
+            queuedIDs.insert(next.identity)
+            queuedPaths.insert(Self.pathKey(folderID: next.folderID, components: next.relativeComponents))
+            scanQueue.append(next)
+        }
         scheduleWork()
     }
 
@@ -1708,6 +1834,7 @@ final class LocalConversionCoordinator: ObservableObject {
         currentRunGeneration += 1
         pendingCandidates = seed
         priorityFeed = feed
+        feedError = nil
         priorityFeed?.generation = currentRunGeneration
         failedIdentitiesInPass.removeAll()
         processedPathsInPass.removeAll()
@@ -1715,10 +1842,14 @@ final class LocalConversionCoordinator: ObservableObject {
         targetedTotal = 0
 
         for folder in readyFolders {
-            folderCursors[folder.id]?.reset()
+            folderCursors[folder.id]?.cancel()
+            scanning.remove(folder.id)
+            folderCursors[folder.id] = LocalIncrementalFolderCursor(folderID: folder.id, rootURL: folder.url)
         }
 
         counters = LocalConversionCounters()
+        runStartedAt = Date()
+        lastActivityAt = Date()
         isRunning = true
         isPaused = false
         statusMessage = message
@@ -1736,6 +1867,8 @@ final class LocalConversionCoordinator: ObservableObject {
         isTargetedRetry = true
 
         counters = LocalConversionCounters()
+        runStartedAt = Date()
+        lastActivityAt = Date()
         isRunning = true
         isPaused = false
         statusMessage = message
@@ -1769,112 +1902,80 @@ final class LocalConversionCoordinator: ObservableObject {
 
         // Overlapped pipeline: up to 3N active tasks across download (1), encode (N), and publication phases
         let maxActiveJobs = effectiveLimit * 3
-        var freeSlots = maxActiveJobs - (activeTasks.count + inFlightPulls)
-        guard freeSlots > 0 else {
-            updateQueueSummary()
-            return
-        }
+        if !isTargetedRetry { scheduleScans() }
 
-        // Consume pending candidates first before pulling new files
-        while freeSlots > 0 && !pendingCandidates.isEmpty {
-            let candidate = pendingCandidates.removeFirst()
-            freeSlots -= 1
-            counters.discoveredCount += 1
-            startConversion(for: candidate)
-        }
-
-        guard freeSlots > 0 else {
-            updateQueueSummary()
-            return
-        }
-
-        // Targeted retry is a finite list: it never pulls from folder cursors.
-        if isTargetedRetry {
-            updateQueueSummary()
-            checkOverallCompletion()
-            return
-        }
-
-        // The folder cursor is serial: one outstanding pull at most, so slow scans never reserve slots that pending priority
-        // candidates or the 3N pipeline bound could use. A pull that becomes a worker reschedules to start the next one.
-        if inFlightPulls == 0 {
-            pullNextCandidateAndConvert()
-        }
-    }
-
-    private func pullNextCandidateAndConvert() {
-        let readyFolders = folders.filter { $0.status.isReady }
-        guard !readyFolders.isEmpty else {
-            checkOverallCompletion()
-            return
-        }
-
-        // Find an unexhausted cursor
-        var selectedCursor: LocalIncrementalFolderCursor? = nil
-        for folder in readyFolders {
-            if let cursor = folderCursors[folder.id], !cursor.isExhausted, cursor.lastError == nil {
-                selectedCursor = cursor
+        while activeTasks.count < maxActiveJobs {
+            let candidate: LocalDiscoveredFile
+            if !pendingCandidates.isEmpty {
+                candidate = pendingCandidates.removeFirst()
+            } else if let next = scanQueue.popFirst() {
+                queuedIDs.remove(next.identity)
+                queuedPaths.remove(Self.pathKey(folderID: next.folderID, components: next.relativeComponents))
+                candidate = next
+            } else {
                 break
             }
+            counters.discoveredCount += 1
+            lastActivityAt = Date()
+            startConversion(for: candidate)
         }
+        updateQueueSummary()
+        checkOverallCompletion()
+    }
 
-        guard let cursor = selectedCursor else {
-            checkOverallCompletion()
-            return
-        }
-
-        inFlightPulls += 1
-        isSearching = true
-        statusMessage = "한 개씩 찾는 중..."
-
-        let activeIDs = Set(activeItems.map(\.identity)).union(pendingCandidates.map(\.identity))
-        let failedIDs = failedIdentitiesInPass
-        let runGen = currentRunGeneration
-
-        Task { [weak self] in
-            let candidate = await cursor.pullNextCandidate(
-                activeIdentities: activeIDs,
-                failedIdentitiesInPass: failedIDs
-            )
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                guard self.currentRunGeneration == runGen else { return }
-
-                self.inFlightPulls = max(0, self.inFlightPulls - 1)
-                self.isSearching = (self.inFlightPulls > 0)
-
-                // The scan only knew the active/pending sets from when the pull began: drop a path that has been queued or
-                // started since (its cursor position is consumed; the next pull continues with the next file).
-                let candidate = candidate.flatMap { self.admitDiscovered([$0]).first }
-
-                if self.isPaused {
-                    if let candidate {
-                        if self.pendingCandidates.count < 4 {
-                            self.pendingCandidates.append(candidate)
-                        }
-                    } else if let err = cursor.lastError {
-                        self.statusMessage = "폴더 오류: \(err)"
+    /// A slow WebDAV call holds only its own root's reader, never a conversion slot.
+    private func scheduleScans() {
+        let generation = currentRunGeneration
+        for folder in folders where folder.status.isReady {
+            let id = folder.id
+            guard let cursor = folderCursors[id], !cursor.isExhausted, scanning.insert(id).inserted else { continue }
+            cursor.pull { [weak self, weak cursor] item, error in
+                guard let self, let cursor, self.currentRunGeneration == generation,
+                      self.folderCursors[id] === cursor, self.scanning.remove(id) != nil else { return }
+                self.lastActivityAt = Date()
+                if let item {
+                    if let next = self.admitDiscovered([item]).first {
+                        self.queuedIDs.insert(next.identity)
+                        self.queuedPaths.insert(Self.pathKey(folderID: id, components: next.relativeComponents))
+                        self.scanQueue.append(next)
                     }
-                    self.updateQueueSummary()
-                    return
-                }
-
-                guard self.isRunning else {
-                    self.checkOverallCompletion()
-                    return
-                }
-
-                if let candidate {
-                    self.counters.discoveredCount += 1
-                    self.startConversion(for: candidate)
-                    self.scheduleWork()
                 } else {
-                    if let err = cursor.lastError {
-                        self.statusMessage = "폴더 오류: \(err)"
+                    cursor.isExhausted = true
+                    cursor.lastError = error
+                    if let error { self.recoveryDetails.append("[폴더 오류] \(error)") }
+                }
+                self.isSearching = !self.scanning.isEmpty
+                self.scheduleWork()
+            }
+        }
+        isSearching = !scanning.isEmpty
+        if (isSearching || priorityFeed != nil) && scanWatch == nil {
+            scanWatch = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled, let self, self.currentRunGeneration == generation else { return }
+                    if self.scanning.isEmpty && self.priorityFeed == nil { self.scanWatch = nil; return }
+                    if let feed = self.priorityFeed, feed.inFlight, Date().timeIntervalSince(feed.inspectionStarted) >= 120 {
+                        // The blocked inspector still owns the pins until its late return.
+                        self.priorityFeed = nil
+                        let error = "이전 작업 기록 \(feed.queue.count + 1)개 미확인 · 2분간 응답 없음"
+                        self.feedError = error
+                        self.recoveryDetails.append("[폴더 오류] \(error)")
+                        self.statusMessage = error
                     }
-                    // Current folder cursor exhausted or encountered an error; try other folders or complete
-                    self.scheduleWork()
+                    for id in Array(self.scanning) {
+                        guard let cursor = self.folderCursors[id], Date().timeIntervalSince(cursor.progress.lastRead) >= 120 else { continue }
+                        // The OS may still be blocked. Ignore its late result without claiming full coverage.
+                        cursor.cancel()
+                        cursor.isExhausted = true
+                        let error = "\(cursor.rootURL.lastPathComponent) 2분간 응답 없음 · 다시 탐색 필요"
+                        cursor.lastError = error
+                        self.recoveryDetails.append("[폴더 오류] \(error)")
+                        self.statusMessage = error
+                        self.scanning.remove(id)
+                    }
+                    self.isSearching = !self.scanning.isEmpty
+                    if !self.isPaused { self.checkOverallCompletion() }
                 }
             }
         }
@@ -1900,7 +2001,6 @@ final class LocalConversionCoordinator: ObservableObject {
                     statusMessage: "폴더 접근 잠금 고정 실패"
                 )
             )
-            scheduleWork()
             return
         }
 
@@ -1922,7 +2022,6 @@ final class LocalConversionCoordinator: ObservableObject {
                     statusMessage: "정리 작업 중이라 시작하지 않음"
                 )
             )
-            scheduleWork()
             return
         }
 
@@ -1944,6 +2043,7 @@ final class LocalConversionCoordinator: ObservableObject {
 
         activeItems.append(item)
         appendRecentItem(item)
+        lastActivityAt = Date()
 
         let context = LocalAttemptContext(
             itemID: itemID,
@@ -2011,11 +2111,17 @@ final class LocalConversionCoordinator: ObservableObject {
 
     private func handleWorkerResult(candidate: LocalDiscoveredFile, result: LocalWorkerResult) {
         let itemID = candidate.id
+        lastActivityAt = Date()
         switch result {
         case .completed(let msg):
             counters.completedCount += 1
             markPathProcessed(candidate)
             updateItemStage(itemID, stage: .completed, message: msg)
+        case .failed(let msg) where msg.contains("엔진 변환 실패 (encode_failed)") &&
+            msg.contains("건너뜁니다.") && ["색·화질", "첨부 파일 또는 특수 데이터", "자막 형식", "ASS/SSA 스타일"].contains(where: { msg.contains($0) }):
+            counters.skippedCount += 1
+            markPathProcessed(candidate)
+            updateItemStage(itemID, stage: .skipped(msg), message: "호환 형식 제외 · 원본 유지")
         case .failed(let msg):
             counters.failedCount += 1
             failedIdentitiesInPass.insert(candidate.identity)
@@ -2053,7 +2159,7 @@ final class LocalConversionCoordinator: ObservableObject {
 
     private func checkOverallCompletion() {
         pumpPriorityFeed() // releases an exhausted feed so it cannot hold the run open
-        guard Self.runHasNothingLeft(activeCount: activeTasks.count, inFlightPulls: inFlightPulls, pendingCount: pendingCandidates.count, feederPending: priorityFeed != nil) else {
+        guard Self.runHasNothingLeft(activeCount: activeTasks.count, inFlightPulls: inFlightPulls, pendingCount: pendingCandidates.count + scanQueue.count, feederPending: priorityFeed != nil) else {
             return
         }
 
@@ -2071,17 +2177,23 @@ final class LocalConversionCoordinator: ObservableObject {
         }
 
         guard isRunning else { return }
+        scanWatch?.cancel()
+        scanWatch = nil
         let wasTargeted = isTargetedRetry
         isRunning = false
         isPaused = false
         isSearching = false
         isTargetedRetry = false
 
-        let folderErrors = wasTargeted ? [] : readyFolders.compactMap { folderCursors[$0.id]?.lastError }
+        var folderErrors = wasTargeted ? [] : readyFolders.compactMap { folderCursors[$0.id]?.lastError }
+        if !wasTargeted {
+            if let feedError { folderErrors.append(feedError) }
+            if readyFolders.count < folders.count { folderErrors.append("연결되지 않은 폴더 \(folders.count - readyFolders.count)개") }
+        }
         if wasTargeted {
             statusMessage = "다시 시도 종료: 완료 \(counters.completedCount)개, 실패 \(counters.failedCount)개, 건너뜀 \(counters.skippedCount)개"
         } else if !folderErrors.isEmpty {
-            statusMessage = "변환 완료 (일부 폴더 오류 발생: \(folderErrors.first ?? "")) - 처리 \(counters.handledCount)개"
+            statusMessage = "일부 미확인 (폴더 오류: \(folderErrors.first ?? "")) - 처리 \(counters.handledCount)개"
         } else if counters.failedCount > 0 {
             statusMessage = "변환 종료: 완료 \(counters.completedCount)개, 실패 \(counters.failedCount)개, 건너뜀 \(counters.skippedCount)개"
         } else if counters.handledCount > 0 {
@@ -2126,6 +2238,7 @@ final class LocalConversionCoordinator: ObservableObject {
     }
 
     private func updateItemStage(_ itemID: UUID, stage: LocalConversionStage, message: String) {
+        lastActivityAt = Date()
         if let idx = activeItems.firstIndex(where: { $0.id == itemID }) {
             activeItems[idx].stage = stage
             activeItems[idx].statusMessage = message
@@ -2145,6 +2258,7 @@ final class LocalConversionCoordinator: ObservableObject {
     }
 
     private func updateItemProgress(_ itemID: UUID, fraction: Double?, label: String?) {
+        lastActivityAt = Date()
         if let idx = activeItems.firstIndex(where: { $0.id == itemID }) {
             activeItems[idx].fraction = fraction
             activeItems[idx].phaseLabel = label
@@ -2160,14 +2274,14 @@ final class LocalConversionCoordinator: ObservableObject {
         activeAttemptCount = activeItems.count
 
         queueSummary = LocalConversionQueueSummary(
-            pendingCount: (isSearching ? 1 : 0) + pendingCandidates.count,
+            pendingCount: scanQueue.count + pendingCandidates.count,
             runningCount: activeItems.count,
             pausedCount: isPaused ? activeItems.count : 0,
             completedCount: counters.completedCount,
             failedCount: counters.failedCount,
             cancelledCount: 0,
             skippedCount: counters.skippedCount,
-            totalCount: counters.discoveredCount
+            totalCount: foundCount
         )
     }
 

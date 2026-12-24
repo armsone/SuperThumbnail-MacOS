@@ -737,66 +737,53 @@ final class NASHelperCoordinator: ObservableObject {
             refreshAutoResumeNote()
             return
         }
-        var restored: [NASHelperFolder] = []
-        var changed = false
-        for index in rememberedRecords.indices {
-            let record = rememberedRecords[index]
-            let resolution = NASRememberedFolderStore.resolve(record)
-            guard let url = resolution.url else { continue }
-            if let fresh = resolution.refreshedBookmark {
-                rememberedRecords[index].bookmark = fresh
-                changed = true
-            }
-            if resolution.issue == nil, rememberedRecords[index].lastPath != url.path {
-                rememberedRecords[index].lastPath = url.path
-                changed = true
-            }
-            if resolution.scopeStarted {
-                scopedAccessURLs[record.id] = url
-            }
-            var folder = NASHelperFolder(id: record.id, url: url.standardizedFileURL, addedDate: record.addedDate, isRemembered: true, mountIssue: resolution.issue)
-            if let issue = resolution.issue {
-                folder.registrationError = issue.recoveryText
-            }
-            restored.append(folder)
+        // Display remembered paths immediately. Only a resolved bookmark can start registration.
+        selectedFolders = rememberedRecords.map { record in
+            NASHelperFolder(id: record.id, url: URL(fileURLWithPath: record.lastPath, isDirectory: true),
+                            addedDate: record.addedDate, registrationError: "폴더 연결 확인 중…",
+                            isRemembered: true, mountIssue: .missingMount)
         }
-        if changed {
-            persistRememberedFolders()
-        }
-        selectedFolders = restored
         launchAutoResumePending = true
-        let reachable = restored.filter { $0.mountIssue == nil }.map { $0.id }
-        if reachable.isEmpty {
-            updateFolderSummaryStatus()
-            evaluateAutoResume()
-        } else {
-            resolveFolderRegistrations(ids: reachable)
-        }
+        reconnectUnreachableFolders()
+        updateFolderSummaryStatus()
     }
 
-    /// Re-resolves remembered folders that were unreachable (mount missing, access lost). Returns the ids that are reachable now.
     private func reconnectUnreachableFolders() {
-        for index in selectedFolders.indices where selectedFolders[index].isRemembered && selectedFolders[index].mountIssue != nil {
-            let current = selectedFolders[index]
-            guard let recordIndex = rememberedRecords.firstIndex(where: { $0.id == current.id }) else { continue }
-            let resolution = NASRememberedFolderStore.resolve(rememberedRecords[recordIndex])
-            guard resolution.issue == nil, let url = resolution.url else {
-                selectedFolders[index].mountIssue = resolution.issue ?? .missingMount
-                selectedFolders[index].registrationError = selectedFolders[index].mountIssue?.recoveryText
-                continue
+        for folder in selectedFolders where folder.isRemembered && folder.mountIssue != nil {
+            guard !pendingResolveIDs.contains(folder.id),
+                  let record = rememberedRecords.first(where: { $0.id == folder.id }) else { continue }
+            let generation = beginResolve(id: record.id)
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let resolution = NASRememberedFolderStore.resolve(record)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.resolveGenerations[record.id] == generation,
+                          let index = self.selectedFolders.firstIndex(where: { $0.id == record.id }) else {
+                        if resolution.scopeStarted { resolution.url?.stopAccessingSecurityScopedResource() }
+                        return
+                    }
+                    self.pendingResolveIDs.remove(record.id)
+                    guard let saved = self.rememberedRecords.firstIndex(of: record),
+                          resolution.issue == nil, let url = resolution.url else {
+                        if resolution.scopeStarted { resolution.url?.stopAccessingSecurityScopedResource() }
+                        let issue = resolution.issue ?? .missingMount
+                        self.selectedFolders[index].mountIssue = issue
+                        self.selectedFolders[index].registrationError = issue.recoveryText
+                        self.updateFolderSummaryStatus()
+                        self.evaluateAutoResume()
+                        return
+                    }
+                    if let fresh = resolution.refreshedBookmark {
+                        self.rememberedRecords[saved].bookmark = fresh
+                    }
+                    self.rememberedRecords[saved].lastPath = url.path
+                    if self.rememberedRecords[saved] != record { self.persistRememberedFolders() }
+                    self.scopedAccessURLs.removeValue(forKey: record.id)?.stopAccessingSecurityScopedResource()
+                    if resolution.scopeStarted { self.scopedAccessURLs[record.id] = url }
+                    self.selectedFolders[index] = NASHelperFolder(id: record.id, url: url.standardizedFileURL,
+                                                                 addedDate: record.addedDate, isRemembered: true)
+                    self.resolveFolderRegistrations(ids: [record.id])
+                }
             }
-            if let fresh = resolution.refreshedBookmark {
-                rememberedRecords[recordIndex].bookmark = fresh
-            }
-            rememberedRecords[recordIndex].lastPath = url.path
-            persistRememberedFolders()
-            if let old = scopedAccessURLs.removeValue(forKey: current.id) {
-                old.stopAccessingSecurityScopedResource()
-            }
-            if resolution.scopeStarted {
-                scopedAccessURLs[current.id] = url
-            }
-            selectedFolders[index] = NASHelperFolder(id: current.id, url: url.standardizedFileURL, addedDate: current.addedDate, isRemembered: true)
         }
     }
 
@@ -1048,6 +1035,7 @@ final class NASHelperCoordinator: ObservableObject {
         forgetRememberedFolder(id: folder.id)
         resolveGenerations.removeValue(forKey: folder.id)
         pendingResolveIDs.remove(folder.id)
+        if selectedFolders.isEmpty { launchAutoResumePending = false }
         if selectedFolders.isEmpty && runState != .stopped {
             stopHelperInternal()
         } else {
@@ -1066,6 +1054,7 @@ final class NASHelperCoordinator: ObservableObject {
         selectedFolders.removeAll()
         resolveGenerations.removeAll()
         pendingResolveIDs.removeAll()
+        launchAutoResumePending = false
         statusMessage = "등록된 폴더를 모두 제거했습니다."
     }
 
@@ -1321,7 +1310,7 @@ final class NASHelperCoordinator: ObservableObject {
         // Fresh descriptor resolve for every selected folder; the join below uses exactly these results (never stale cache).
         var fresh: [(folder: NASHelperFolder, outcome: NASFolderResolveOutcome)] = []
         let candidateFolders = targetFolderIDs.map { ids in selectedFolders.filter { ids.contains($0.id) } } ?? selectedFolders
-        for folder in candidateFolders {
+        for folder in candidateFolders where folder.mountIssue == nil {
             let generation = beginResolve(id: folder.id)
             let pinned = await NASHelperCoordinator.pinAndResolve(
                 transport: transport, url: folder.url, folderID: folder.id, connection: connection

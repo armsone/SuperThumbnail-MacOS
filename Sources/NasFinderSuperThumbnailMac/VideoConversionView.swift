@@ -120,7 +120,16 @@ struct VideoConversionView: View {
     }
 
     private var nasRoutedFolders: [LocalFolderItem] {
-        coordinator.folders.filter { !$0.status.isReady }
+        coordinator.folders.filter {
+            switch $0.status {
+            case .requiresSharedCoordination, .notLocalVolume: return true
+            case .localReady, .volumeMetadataUnavailable: return false
+            }
+        }
+    }
+
+    private var unresolvedCount: Int {
+        coordinator.folders.count - directFolders.count - nasRoutedFolders.count
     }
 
     private var targetedHelperFolderIDs: Set<UUID> {
@@ -137,7 +146,7 @@ struct VideoConversionView: View {
     }
 
     private var showsNASProgress: Bool {
-        helperCoordinator.hasActiveWork || (directFolders.isEmpty && !nasRoutedFolders.isEmpty)
+        helperCoordinator.hasActiveWork || (directFolders.isEmpty && unresolvedCount == 0 && !nasRoutedFolders.isEmpty)
     }
 
     private var displayedConcurrency: Int {
@@ -175,10 +184,14 @@ struct VideoConversionView: View {
             ScrollView {
                 VStack(spacing: 18) {
                     gatingAndNoticeBanners
+                    if !showsNASProgress && unresolvedCount > 0 {
+                        connectionNotice
+                        progressCard
+                    }
                     folderManagementCard
                     if showsNASProgress {
                         nasProgressCard
-                    } else {
+                    } else if unresolvedCount == 0 {
                         progressCard
                     }
                     if !showsNASProgress {
@@ -411,7 +424,10 @@ struct VideoConversionView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("중단된 작업 표시를 정리하고 다시 시도할 영상을 확인하는 중...")
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = context.date.timeIntervalSince(coordinator.recoveryStartedAt)
+                        Text("\(coordinator.statusMessage) · \(durationText(max(0, elapsed)))" + (elapsed >= 30 ? " · 응답 지연" : ""))
+                    }
                         .font(.caption)
                         .foregroundStyle(primaryColor)
                     Spacer()
@@ -492,6 +508,32 @@ struct VideoConversionView: View {
     }
 
     // MARK: - Folder Management Card (작업 폴더)
+
+    private var connectionNotice: some View {
+        let ready = directFolders.count
+        let total = ready + unresolvedCount
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("직접 연결 \(ready)/\(total)개 · 미확인 \(unresolvedCount)개", systemImage: "externaldrive.connected.to.line.below")
+                    .font(.headline)
+                Spacer()
+                Button("이전 변환 기록 \(coordinator.recentItems.count)건") { showingHistorySheet = true }
+                    .buttonStyle(.borderless)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let elapsed = context.date.timeIntervalSince(coordinator.connectionCheckStarted)
+                Text("폴더 확인 시작 후 \(durationText(elapsed))" + (elapsed >= 30 ? " · 연결 지연 또는 실패" : ""))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(warnColor)
+            }
+            Text("미확인 폴더의 영상 수와 남은 시간은 아직 알 수 없습니다. Finder에서 NAS 연결을 확인한 뒤 작업 폴더의 ‘새로고침’을 눌러 주세요.")
+                .font(.caption)
+                .foregroundStyle(secondaryColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(warnSoftColor, in: RoundedRectangle(cornerRadius: 8))
+    }
 
     private var folderManagementCard: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -602,8 +644,8 @@ struct VideoConversionView: View {
                     .padding(.vertical, 2)
                     .background(warnSoftColor, in: RoundedRectangle(cornerRadius: 4))
                     .foregroundStyle(warnColor)
-            case .volumeMetadataUnavailable:
-                Text("확인 불가")
+            case .volumeMetadataUnavailable(let reason):
+                Text(reason.contains("errno 60") ? "NAS 응답 시간 초과 · 새로고침" : reason)
                     .font(.caption2.bold())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -644,15 +686,20 @@ struct VideoConversionView: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("새 변환 대상 한 개씩 찾는 중…")
+                        Text("전체 대상 집계 중…")
                             .font(.caption)
                             .foregroundStyle(secondaryColor)
                     }
                 }
+                if coordinator.isPaused {
+                    Label("일시정지됨", systemImage: "pause.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(warnColor)
+                }
             }
 
             HStack(spacing: 24) {
-                counterMetric("발견", coordinator.counters.discoveredCount, subtext: coordinator.isSearching ? "탐색 중" : "변환 대상", valueColor: primaryColor)
+                counterMetric("발견", coordinator.foundCount, subtext: coordinator.isSearching ? "탐색 중" : "변환 대상", valueColor: primaryColor)
                 counterMetric("완료", coordinator.counters.completedCount, subtext: "MP4 완료", valueColor: accentColor)
                 counterMetric("진행 중", coordinator.counters.inProgressCount, subtext: "준비·변환·저장", valueColor: primaryColor)
                 counterMetric("실패", coordinator.counters.failedCount, subtext: "오류 발생", valueColor: coordinator.counters.failedCount > 0 ? dangerColor : primaryColor)
@@ -660,14 +707,22 @@ struct VideoConversionView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(alignment: .center) {
                     Text("전체 작업 진행").font(.subheadline.bold())
+                    if coordinator.knownTotalCount == nil {
+                        Text("발견 기준 · 전체 미확정")
+                            .font(.caption2.bold())
+                            .foregroundStyle(warnColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(warnSoftColor, in: RoundedRectangle(cornerRadius: 4))
+                    }
                     Spacer()
                     if let total = coordinator.knownTotalCount {
                         Text("\(coordinator.counters.handledCount) / \(total)개 처리")
                             .font(.body.monospacedDigit().bold())
                     } else {
-                        Text("\(coordinator.counters.handledCount)개 처리 · \(coordinator.counters.discoveredCount)개 확인")
+                        Text("\(coordinator.counters.handledCount)개 처리 · \(coordinator.foundCount)개 발견")
                             .font(.body.monospacedDigit().bold())
                     }
                 }
@@ -684,11 +739,18 @@ struct VideoConversionView: View {
                 } else {
                     ProgressView(value: 0).progressViewStyle(.linear)
                 }
-                if coordinator.knownTotalCount == nil {
-                    Text(coordinator.folders.isEmpty ? "폴더를 선택하면 전체 처리 현황이 표시됩니다." : "전체 대상 확인 중 · 영상을 한 개씩 찾으며 처리합니다.")
-                        .font(.caption)
-                        .foregroundStyle(secondaryColor)
+
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    VStack(alignment: .leading, spacing: 4) {
+                        if coordinator.isRunning {
+                            progressTiming
+                            if coordinator.knownTotalCount == nil { Text(coordinator.scanSummary) }
+                        }
+                    }
                 }
+                .font(.caption2)
+                .foregroundStyle(secondaryColor)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             if coordinator.activeItems.isEmpty {
@@ -698,7 +760,8 @@ struct VideoConversionView: View {
                         Image(systemName: "film")
                             .font(.title2)
                             .foregroundStyle(secondaryColor)
-                        Text(coordinator.isRunning ? "다음 변환 대상 파일을 확인하고 있습니다." : "대기 중인 변환 작업이 없습니다.")
+                        Text(coordinator.isRunning ? "폴더와 이전 작업 기록을 확인하고 있습니다." :
+                            (unresolvedCount > 0 ? "변환 대기 · 폴더 연결을 확인해 주세요." : "대기 중인 변환 작업이 없습니다."))
                             .font(.caption)
                             .foregroundStyle(secondaryColor)
                     }
@@ -722,6 +785,61 @@ struct VideoConversionView: View {
         }
         .padding(20)
         .background(cardBackground)
+    }
+
+    /// Timing row shown under the overall progress bar. Values are computed from the coordinator's run clock.
+    private var progressTiming: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 18) {
+                if let elapsed = coordinator.elapsedSeconds {
+                    timingMetric("경과", durationText(elapsed))
+                }
+                if let idle = coordinator.secondsSinceActivity {
+                    timingMetric("최근 진행", recentActivityText(idle))
+                }
+                if let remaining = coordinator.estimatedRemainingSeconds {
+                    timingMetric(coordinator.knownTotalCount == nil ? "발견분 잔여" : "예상 잔여", "약 \(durationText(remaining))")
+                }
+            }
+            if let reason = coordinator.remainingEstimateUnavailableReason {
+                Text(reason)
+                    .font(.caption2)
+                    .foregroundStyle(warnColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func timingMetric(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(secondaryColor)
+            Text(value)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(primaryColor)
+        }
+    }
+
+    private func durationText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 1 { return "1초 미만" }
+        let days = total / 86_400
+        let hours = (total % 86_400) / 3_600
+        let minutes = (total % 3_600) / 60
+        let secs = total % 60
+        if days > 0 { return "\(days)일 \(hours)시간" }
+        if hours > 0 { return "\(hours)시간 \(minutes)분" }
+        if minutes > 0 { return "\(minutes)분 \(secs)초" }
+        return "\(secs)초"
+    }
+
+    private func recentActivityText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total <= 1 { return "1초 이내" }
+        if total < 60 { return "\(total)초 전" }
+        if total < 3_600 { return "\(total / 60)분 \(total % 60)초 전" }
+        return "\(total / 3_600)시간 \((total % 3_600) / 60)분 전"
     }
 
     private func counterMetric(_ label: String, _ value: Int, subtext: String, valueColor: Color) -> some View {

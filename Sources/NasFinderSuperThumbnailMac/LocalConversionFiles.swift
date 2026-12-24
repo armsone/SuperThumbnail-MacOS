@@ -381,6 +381,7 @@ struct LocalPublishedResumeProof: Equatable, Sendable {
     /// False for a read-only candidate whose MP4 recovery only matched by journal and size (no full SHA-256 read at start-up).
     /// The worker never relies on this flag: `verifyResumedPublication` always proves the full SHA-256 before any thumbnail write.
     var outputHashVerifiedByRecovery: Bool = true
+    var legacyJournalName: Bool = false
 }
 
 struct LocalDiscoveredFile: Identifiable, Equatable, Sendable {
@@ -416,190 +417,188 @@ struct LocalDiscoveredFile: Identifiable, Equatable, Sendable {
 
 // MARK: - Retained Incremental Folder Cursor
 
-/// Retained incremental directory cursor for on-demand candidate discovery.
-/// Avoids materializing whole-folder file queues or shared pending/done manifests.
-/// Pulls candidates one at a time as conversion capacity becomes available.
+/// One serial reader per root. Only the worker queue touches the enumerator;
+/// cancellation and progress never acquire a lock held across filesystem calls.
 final class LocalIncrementalFolderCursor: @unchecked Sendable {
     let folderID: UUID
     let rootURL: URL
-
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "local.folder.scan", qos: .utility)
     private var enumerator: FileManager.DirectoryEnumerator?
-    private var isStarted = false
-    private(set) var isExhausted = false
-    private(set) var lastError: String? = nil
+    private var cachedParent: URL?
+    private var siblings: Set<String>?
+    private let lock = NSLock()
+    private var entries = 0
+    private var lastRead = Date()
+    private var stopped = false
+    private var readError: String?
+    private var cancelled: Bool { lock.withLock { stopped } }
+    var progress: (entries: Int, lastRead: Date) { lock.withLock { (entries, lastRead) } }
+
+    // Coordinator-owned state. Worker results are delivered on the main actor.
+    @MainActor var isExhausted = false
+    @MainActor var lastError: String?
 
     init(folderID: UUID, rootURL: URL) {
         self.folderID = folderID
         self.rootURL = rootURL.standardizedFileURL
     }
 
-    /// Resets the cursor to restart traversal on a new conversion pass.
-    func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        enumerator = nil
-        isStarted = false
-        isExhausted = false
-        lastError = nil
+    func cancel() { lock.withLock { stopped = true } }
+
+    private func recordError(_ message: String) {
+        if readError == nil { readError = message }
     }
 
-    /// Pulls ONE eligible legacy video candidate off MainActor.
-    /// Returns nil when exhausted, on error, or when no eligible candidate remains.
-    func pullNextCandidate(
-        activeIdentities: Set<LocalFileIdentity>,
-        failedIdentitiesInPass: Set<LocalFileIdentity>
-    ) async -> LocalDiscoveredFile? {
-        await Task.detached(priority: .userInitiated) { [self] () -> LocalDiscoveredFile? in
-            self.lock.lock()
-            defer { self.lock.unlock() }
+    func pull(_ deliver: @escaping @MainActor @Sendable (LocalDiscoveredFile?, String?) -> Void) {
+        lock.withLock { lastRead = .now }
+        queue.async { [self] in
+            guard !cancelled else { return }
+            let item = nextCandidate()
+            let error = readError
+            DispatchQueue.main.async { deliver(item, error) }
+        }
+    }
 
-            if self.isExhausted || self.lastError != nil {
-                return nil
-            }
-
-            if !self.isStarted {
-                self.isStarted = true
-                let fileManager = FileManager.default
-                guard fileManager.fileExists(atPath: self.rootURL.path) else {
-                    self.lastError = "폴더 경로를 찾을 수 없습니다: \(self.rootURL.lastPathComponent)"
-                    return nil
-                }
-
-                guard let dirEnum = fileManager.enumerator(
-                    at: self.rootURL,
-                    includingPropertiesForKeys: [
-                        .isRegularFileKey,
-                        .isSymbolicLinkKey,
-                        .isDirectoryKey,
-                        .fileSizeKey,
-                        .contentModificationDateKey
-                    ],
-                    options: [.skipsPackageDescendants]
-                ) else {
-                    self.lastError = "폴더 탐색기를 열 수 없습니다: \(self.rootURL.lastPathComponent)"
-                    return nil
-                }
-                self.enumerator = dirEnum
-            }
-
-            guard let enumerator = self.enumerator else {
-                return nil
-            }
-
-            let rootPath = self.rootURL.path
+    private func nextCandidate() -> LocalDiscoveredFile? {
+        if enumerator == nil {
             let fileManager = FileManager.default
-
-            while let fileURL = enumerator.nextObject() as? URL {
-                let relativePath: String
-                if fileURL.path.hasPrefix(rootPath) {
-                    let dropCount = rootPath.hasSuffix("/") ? rootPath.count : rootPath.count + 1
-                    relativePath = String(fileURL.path.dropFirst(dropCount))
-                } else {
-                    relativePath = fileURL.lastPathComponent
-                }
-
-                let components = relativePath.split(separator: "/").map(String.init)
-
-                // Validate components using lexical helper
-                guard let checkedComponents = try? NASPathSecurity.checkedComponents(components) else {
-                    continue
-                }
-
-                // Exclude hidden control/cache folders and files (starting with '.')
-                if checkedComponents.contains(where: { $0.hasPrefix(".") }) {
-                    if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-
-                // Exclude paths containing '_원본'
-                if checkedComponents.contains(where: { $0.contains(LocalConversionConstants.excludedOriginalMarker) }) {
-                    if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-
-                // Exclude vaults (.NasFinder-Vault, .NasFinder-Handoff)
-                if checkedComponents.contains(where: { $0 == LocalConversionConstants.vaultDirName || $0 == LocalConversionConstants.handoffDirName }) {
-                    if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-
-                if let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]) {
-                    if values.isDirectory == true {
-                        continue
-                    }
-                    if values.isSymbolicLink == true {
-                        continue
-                    }
-                    guard values.isRegularFile == true else {
-                        continue
-                    }
-                }
-
-                // Exclude .mp4 (already final/MP4 format)
-                let ext = fileURL.pathExtension.lowercased()
-                guard ext != LocalConversionConstants.finalExtension else {
-                    continue
-                }
-
-                // Only supported legacy video formats
-                guard LocalConversionConstants.supportedLegacyExtensions.contains(ext) else {
-                    continue
-                }
-
-                // Conflict pre-check in parent directory:
-                // If stem.mp4 or stem_원본.ext already exists, skip
-                let fileName = fileURL.lastPathComponent
-                let stem = (fileName as NSString).deletingPathExtension
-                let originalExt = (fileName as NSString).pathExtension
-                guard !stem.isEmpty, !originalExt.isEmpty else { continue }
-
-                let parentDir = fileURL.deletingLastPathComponent()
-                let finalURL = parentDir.appendingPathComponent("\(stem).\(LocalConversionConstants.finalExtension)")
-                if fileManager.fileExists(atPath: finalURL.path) {
-                    continue
-                }
-
-                let backupURL = parentDir.appendingPathComponent("\(stem)\(LocalConversionConstants.backupSuffix).\(originalExt)")
-                if fileManager.fileExists(atPath: backupURL.path) {
-                    continue
-                }
-
-                // Strict lstat to verify regular file and capture stable identity
-                guard let identity = try? LocalFileIdentity.inspect(path: fileURL.path) else {
-                    continue
-                }
-
-                // Skip if currently active in another conversion slot
-                if activeIdentities.contains(identity) {
-                    continue
-                }
-
-                // Skip if previously failed in the current pass (do not reattempt indefinitely)
-                if failedIdentitiesInPass.contains(identity) {
-                    continue
-                }
-
-                // Found ONE eligible candidate
-                return LocalDiscoveredFile(
-                    folderID: self.folderID,
-                    url: fileURL,
-                    relativePath: relativePath,
-                    relativeComponents: checkedComponents,
-                    fileSize: identity.size,
-                    identity: identity
-                )
+            guard fileManager.fileExists(atPath: self.rootURL.path) else {
+                readError = "폴더 경로를 찾을 수 없습니다: \(self.rootURL.lastPathComponent)"
+                return nil
             }
 
-            self.isExhausted = true
+            guard let dirEnum = fileManager.enumerator(
+                at: self.rootURL,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey,
+                    .isSymbolicLinkKey,
+                    .isDirectoryKey
+                ],
+                options: [.skipsPackageDescendants],
+                errorHandler: { [weak self] url, error in
+                    self?.recordError("\(url.lastPathComponent) 목록 읽기 실패 (\((error as NSError).code))")
+                    return self?.cancelled == false
+                }
+            ) else {
+                readError = "폴더 탐색기를 열 수 없습니다: \(self.rootURL.lastPathComponent)"
+                return nil
+            }
+            self.enumerator = dirEnum
+        }
+
+        guard let enumerator = self.enumerator else {
             return nil
-        }.value
+        }
+
+        let rootPath = self.rootURL.path
+        while !cancelled, let fileURL = enumerator.nextObject() as? URL {
+            lock.withLock {
+                entries += 1
+                lastRead = .now
+            }
+            let relativePath: String
+            if fileURL.path.hasPrefix(rootPath) {
+                let dropCount = rootPath.hasSuffix("/") ? rootPath.count : rootPath.count + 1
+                relativePath = String(fileURL.path.dropFirst(dropCount))
+            } else {
+                relativePath = fileURL.lastPathComponent
+            }
+
+            let components = relativePath.split(separator: "/").map(String.init)
+
+            // Validate components using lexical helper
+            guard let checkedComponents = try? NASPathSecurity.checkedComponents(components) else {
+                continue
+            }
+
+            // Exclude hidden control/cache folders and files (starting with '.')
+            if checkedComponents.contains(where: { $0.hasPrefix(".") }) {
+                if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            // Exclude paths containing '_원본'
+            if checkedComponents.contains(where: { $0.contains(LocalConversionConstants.excludedOriginalMarker) }) {
+                if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            // Exclude vaults (.NasFinder-Vault, .NasFinder-Handoff)
+            if checkedComponents.contains(where: { $0 == LocalConversionConstants.vaultDirName || $0 == LocalConversionConstants.handoffDirName }) {
+                if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            if let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]) {
+                if values.isDirectory == true {
+                    continue
+                }
+                if values.isSymbolicLink == true {
+                    continue
+                }
+                guard values.isRegularFile == true else {
+                    continue
+                }
+            }
+
+            // Exclude .mp4 (already final/MP4 format)
+            let ext = fileURL.pathExtension.lowercased()
+            guard ext != LocalConversionConstants.finalExtension else {
+                continue
+            }
+
+            // Only supported legacy video formats
+            guard LocalConversionConstants.supportedLegacyExtensions.contains(ext) else {
+                continue
+            }
+
+            // Conflict pre-check in parent directory:
+            // If stem.mp4 or stem_원본.ext already exists, skip
+            let fileName = fileURL.lastPathComponent
+            let stem = (fileName as NSString).deletingPathExtension
+            let originalExt = (fileName as NSString).pathExtension
+            guard !stem.isEmpty, !originalExt.isEmpty else { continue }
+
+            let parentDir = fileURL.deletingLastPathComponent()
+            // One listing per directory instead of two potentially remote negative
+            // lookups per video. Publication still checks for conflicts under the claim.
+            if parentDir != cachedParent {
+                cachedParent = parentDir
+                do {
+                    siblings = Set(try FileManager.default.contentsOfDirectory(atPath: parentDir.path))
+                } catch {
+                    siblings = nil
+                    recordError("\(parentDir.lastPathComponent) 목록 확인 실패 (\((error as NSError).code))")
+                }
+            }
+            guard let siblings, !cancelled,
+                  !siblings.contains("\(stem).\(LocalConversionConstants.finalExtension)"),
+                  !siblings.contains("\(stem)\(LocalConversionConstants.backupSuffix).\(originalExt)") else { continue }
+
+            // Strict lstat to verify regular file and capture stable identity
+            guard let identity = try? LocalFileIdentity.inspect(path: fileURL.path) else {
+                recordError("\(rootURL.lastPathComponent) 영상 정보 확인 실패")
+                continue
+            }
+
+            // Found ONE eligible candidate
+            return LocalDiscoveredFile(
+                folderID: self.folderID,
+                url: fileURL,
+                relativePath: relativePath,
+                relativeComponents: checkedComponents,
+                fileSize: identity.size,
+                identity: identity
+            )
+        }
+
+        return nil
     }
 }
 
@@ -987,8 +986,19 @@ enum LocalPublicationManager {
         NSError(domain: "LocalConversionError", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private static func journalName(stem: String, attemptID: String, suffix: String) -> String {
-        ".\(stem).journal-\(attemptID)-\(suffix).json"
+    /// Reserve room for both UUIDs (attempt and exclusive temporary) even on decomposing filesystems.
+    /// The compact namespace never substitutes for verifying the original name and identity in the record.
+    static func journalPrefix(stem: String) -> String {
+        let legacy = ".\(stem).journal-"
+        let suffixBytes = 36 + "-published.json.tmp-".utf8.count + 36
+        guard legacy.decomposedStringWithCanonicalMapping.utf8.count + suffixBytes > 255 else { return legacy }
+        let digest = SHA256.hash(data: Data(stem.precomposedStringWithCanonicalMapping.utf8))
+        return ".nfsj-" + digest.map { String(format: "%02x", $0) }.joined() + "-"
+    }
+
+    private static func journalName(stem: String, attemptID: String, suffix: String, legacy: Bool = false) -> String {
+        let prefix = legacy ? ".\(stem).journal-" : journalPrefix(stem: stem)
+        return "\(prefix)\(attemptID)-\(suffix).json"
     }
 
     /// Writes the next-state journal exclusively, then removes the previous one and syncs the directory.
@@ -1431,7 +1441,7 @@ enum LocalPublicationManager {
               record.outputSha256.allSatisfy({ "0123456789abcdef".contains($0) }) else {
             throw conversionError(61, "이전 발행 기록이 이 원본과 정확히 맞지 않아 이어서 진행하지 않습니다 (모든 파일 보존).")
         }
-        let publishedJournalName = journalName(stem: stem, attemptID: record.attemptID, suffix: isDeleting ? "deleting" : "published")
+        let publishedJournalName = journalName(stem: stem, attemptID: record.attemptID, suffix: isDeleting ? "deleting" : "published", legacy: proof.legacyJournalName)
         _ = try NASPathSecurity.checkedComponents([finalFileName, backupFileName, record.stagedFileName, publishedJournalName])
 
         // Current claim must be this process's own, and the original must still be exactly what the journal recorded.
@@ -1623,7 +1633,15 @@ enum LocalPublicationManager {
         func verifyFinalUnchanged() throws {
             if parentIsWebDAV {
                 // Server-refreshed metadata first: the stat below must not come from a stale inode cache.
-                guard enumerateDirectoryRefreshingMetadata(dirFD: dirFD, expecting: published.finalFileName) else {
+                var refreshed = enumerateDirectoryRefreshingMetadata(dirFD: dirFD, expecting: published.finalFileName)
+                // A newly renamed entry may be absent from the first WebDAV listing. No partial listing is accepted.
+                for delay in [100_000, 300_000] where !refreshed {
+                    try Task.checkCancellation()
+                    usleep(useconds_t(delay))
+                    try Task.checkCancellation()
+                    refreshed = enumerateDirectoryRefreshingMetadata(dirFD: dirFD, expecting: published.finalFileName)
+                }
+                guard refreshed else {
                     throw conversionError(30, "MP4 폴더 목록을 확인하지 못해 서버 기준 시각을 알 수 없습니다 (원본은 보존됨).")
                 }
             }
@@ -2240,7 +2258,8 @@ enum LocalCrashRecovery {
         }
 
         let prefix = ".\(stem).journal-"
-        for name in items where name.hasPrefix(prefix) && name.hasSuffix(".json") {
+        let currentPrefix = LocalPublicationManager.journalPrefix(stem: stem)
+        for name in items where (name.hasPrefix(prefix) || name.hasPrefix(currentPrefix)) && name.hasSuffix(".json") {
             let journalURL = parentDir.appendingPathComponent(name)
 
             var statBuf = stat()

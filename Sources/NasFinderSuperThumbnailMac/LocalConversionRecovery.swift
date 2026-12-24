@@ -736,6 +736,16 @@ enum LocalConversionRecovery {
         return out
     }
 
+    private static func recoveryJournalPrefix(stem: String, names: Set<String>) throws -> String {
+        let current = LocalPublicationManager.journalPrefix(stem: stem)
+        let old = ".\(stem).journal-"
+        guard current != old, names.contains(where: { $0.hasPrefix(old) }) else { return current }
+        guard !names.contains(where: { $0.hasPrefix(current) }) else {
+            throw fail("기존 기록과 새 기록이 함께 있어 원본과 기록을 보존합니다.")
+        }
+        return old
+    }
+
     /// 정확히 하나의 스키마 2 `outputPublished`(또는 원본이 남은 `deletionStarted`) 저널이 이 작업 표시의 이름·원본 식별 값(dev/ino/크기)과 맞을 때만 돌려준다.
     /// 원본 mtime은 WebDAV가 바꿔 보일 수 있어 비교하지 않는다. 그 외에는 기존처럼 남겨 둔다.
     /// 확정(`.json`로 끝나는) 저널은 정확히 하나여야 한다. 같은 시도가 남긴 `*.json.tmp-<uuid>` 임시 파일은
@@ -763,7 +773,7 @@ enum LocalConversionRecovery {
         let isDeleting = record.state == .deletionStarted
         guard record.schema == LocalJournalRecord.currentSchema, record.state == .outputPublished || isDeleting,
               let attempt = UUID(uuidString: record.attemptID), attempt.uuidString.lowercased() == record.attemptID,
-              journalName == ".\(stem).journal-\(record.attemptID)-\(isDeleting ? "deleting" : "published").json",
+              journalName == "\(journalPrefix)\(record.attemptID)-\(isDeleting ? "deleting" : "published").json",
               record.thumbnailFileName.map({ !$0.isEmpty && (try? NASPathSecurity.checkedComponents([$0])) != nil }) ?? true,
               record.originalFileName == sourceName,
               record.finalFileName == expectedOutput,
@@ -779,7 +789,7 @@ enum LocalConversionRecovery {
             throw fail("발행 기록(저널)이 이 작업 표시와 정확히 맞지 않아 남겨 둠")
         }
         let tempNames = journalNames.subtracting(committedNames).sorted()
-        let ignored = try validateAttemptJournalTemps(parentFD: parentFD, names: tempNames, stem: stem, published: record)
+        let ignored = try validateAttemptJournalTemps(parentFD: parentFD, names: tempNames, stem: stem, published: record, legacy: journalPrefix != LocalPublicationManager.journalPrefix(stem: stem))
         return (record, ignored)
     }
 
@@ -791,9 +801,11 @@ enum LocalConversionRecovery {
         parentFD: Int32,
         names: [String],
         stem: String,
-        published: LocalJournalRecord
+        published: LocalJournalRecord,
+        legacy: Bool = false
     ) throws -> [String] {
-        let base = ".\(stem).journal-\(published.attemptID)-"
+        let prefix = legacy ? ".\(stem).journal-" : LocalPublicationManager.journalPrefix(stem: stem)
+        let base = "\(prefix)\(published.attemptID)-"
         var ignored: [String] = []
         for name in names {
             let kinds: [(marker: String, state: LocalJournalRecord.State)] = [
@@ -1290,7 +1302,7 @@ enum LocalConversionRecovery {
         if context.parentNames.contains(expectedBackup) {
             throw fail("보존 이름 파일(\(expectedBackup))이 있어 남겨 둠")
         }
-        let journalPrefix = ".\(parts.stem).journal-"
+        let journalPrefix = try recoveryJournalPrefix(stem: parts.stem, names: context.parentNames)
         var publishedJournal: LocalJournalRecord?
         var ignoredJournalTemps: [String] = []
         if context.parentNames.contains(where: { $0.hasPrefix(journalPrefix) }) {
@@ -1485,7 +1497,8 @@ enum LocalConversionRecovery {
                         relativePath: candidate.relativePath, relativeComponents: candidate.relativeComponents,
                         fileSize: candidate.fileSize, identity: candidate.identity,
                         publishedResume: LocalPublishedResumeProof(
-                            record: publishedJournal, outputIdentity: verifiedOutput, sourceTimestampDrift: timestampDrift
+                            record: publishedJournal, outputIdentity: verifiedOutput, sourceTimestampDrift: timestampDrift,
+                            legacyJournalName: journalPrefix != LocalPublicationManager.journalPrefix(stem: parts.stem)
                         )
                     )
                     let tempNote = ignoredJournalTemps.isEmpty
@@ -1684,7 +1697,7 @@ extension LocalConversionRecovery {
             parentNames = Set(try listEntries(of: parentFD).map(\.name))
             namesCache[parentKey] = parentNames
         }
-        let journalPrefix = ".\(parts.stem).journal-"
+        let journalPrefix = try recoveryJournalPrefix(stem: parts.stem, names: parentNames)
         guard parentNames.contains(where: { $0.hasPrefix(journalPrefix) }) else { return .skip(nil) }
 
         let sourceFD = openat(parentFD, sourceName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -1741,7 +1754,8 @@ extension LocalConversionRecovery {
             fileSize: sourceIdentity.size,
             identity: sourceIdentity,
             publishedResume: LocalPublishedResumeProof(
-                record: record, outputIdentity: output, sourceTimestampDrift: timestampDrift, outputHashVerifiedByRecovery: false
+                record: record, outputIdentity: output, sourceTimestampDrift: timestampDrift, outputHashVerifiedByRecovery: false,
+                legacyJournalName: journalPrefix != LocalPublicationManager.journalPrefix(stem: parts.stem)
             )
         ))
     }

@@ -945,13 +945,17 @@ def handle_scan(req_path: str, req_data: Dict[str, Any], req_uid: int) -> None:
 
 def probe_file(filepath: str, timeout: int = PROBE_TIMEOUT) -> Optional[Dict[str, Any]]:
     """ffprobe as a tracked process: bounded by timeout and stopped promptly by a cancel request."""
-    global current_process
     cmd = [
         FFPROBE, "-v", "error",
         "-show_entries", "format=format_name,duration:stream=index,codec_name,codec_tag_string,profile,level,codec_type,duration,nb_frames,width,height,avg_frame_rate,r_frame_rate,time_base,sample_aspect_ratio,display_aspect_ratio,sample_rate,channels,color_space,color_transfer,color_primaries,pix_fmt,bits_per_raw_sample:stream_disposition=attached_pic",
         "-of", "json",
         filepath
     ]
+    return _probe_json(filepath, cmd, timeout)
+
+
+def _probe_json(filepath: str, cmd: List[str], timeout: int) -> Optional[Dict[str, Any]]:
+    global current_process
     out_f = tempfile.TemporaryFile()
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1342,7 +1346,14 @@ def audio_sample_rate_map(audio_streams: List[Dict[str, Any]]) -> Dict[int, floa
     return rates
 
 
-def recovery_audio_model(ts: List[float], ns: List[int], sr: float, tb: float) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+def is_asf_source(probe: Optional[Dict[str, Any]]) -> bool:
+    fmt = probe.get("format") if isinstance(probe, dict) else None
+    return isinstance(fmt, dict) and "asf" in str(fmt.get("format_name", "")).split(",")
+
+
+def recovery_audio_model(
+    ts: List[float], ns: List[int], sr: float, tb: float, allow_asf_packed: bool = False
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     """Recovery-only model of a SOURCE audio stream's decoded block clock. Every decoded block and sample is kept; nothing is
     flattened to N/SR. For block k (first sample position S_k) the step is ts[k] - (ts[k-1] + ns[k-1]/sr).
     - |step| <= 2*tb + 2/sr (container quantization): continuous.
@@ -1357,6 +1368,25 @@ def recovery_audio_model(ts: List[float], ns: List[int], sr: float, tb: float) -
     if n == 0 or len(ns) != n or sr <= 0:
         return "디코딩 프레임 정보가 없거나 불완전합니다", None
     quant = 2.0 * tb + 2.0 / sr
+    if allow_asf_packed:
+        # Mirror the encoder at each decoded WMA block, retaining every
+        # forward gap. Bound overlapping blocks by their actual sample spans.
+        packed = [ts[0]]
+        block_cap = max(ns) / sr + quant
+        for k in range(1, n):
+            end = packed[-1] + ns[k - 1] / sr
+            overlap = end - ts[k]
+            # Two consecutive packed blocks may exceed one block only
+            # when the next timestamp catches up with all decoded samples.
+            cap = block_cap
+            if k >= 2 and k + 1 < n and ts[k + 1] >= end + ns[k] / sr - quant:
+                cap = max(cap, (ns[k - 2] + ns[k - 1]) / sr + quant)
+            if ts[k] < ts[k - 1] or overlap > min(AUDIO_GAP_MAX, cap):
+                return f"샘플 시간축이 프레임 #{k}에서 되감깁니다", None
+            if overlap > AUDIO_JITTER_STEP_MAX and ns[k - 1] % 1024:
+                return f"프레임 #{k}의 WMA 블록 크기가 맞지 않습니다", None
+            packed.append(max(end, ts[k]))
+        ts = packed
     pos, exp, marks = [0], [ts[0]], []
     gap = dev = 0.0
     devs = [0.0]
@@ -1853,6 +1883,23 @@ def whole_stream_cadence(times: List[float]) -> Optional[float]:
     return med
 
 
+def _aac_priming_already_skipped(path: str, stream_id: int, first_decoded: float, rate: float) -> bool:
+    """Require packet evidence that the decoder has already discarded exactly one AAC block."""
+    result = _probe_json(path, [
+        FFPROBE, "-v", "error", "-select_streams", str(stream_id), "-read_intervals", "%+#1",
+        "-show_entries", "packet=pts_time,stream_index:packet_side_data=side_data_type,skip_samples",
+        "-of", "json", path,
+    ], PROBE_TIMEOUT)
+    try:
+        packet, = (result or {}).get("packets", [])
+        skips = [sd.get("skip_samples") for sd in packet.get("side_data_list", [])
+                 if sd.get("side_data_type") == "Skip Samples"]
+        return (packet["stream_index"] == stream_id and skips == [AAC_FRAME_SAMPLES]
+                and abs(first_decoded - float(packet["pts_time"]) - AAC_FRAME_SAMPLES / rate) <= AVI_TS_TOLERANCE)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def verify_decoded_presentation_match(
     source_path: str,
     out_path: str,
@@ -2021,7 +2068,13 @@ def verify_decoded_presentation_match(
             # AAC re-encode introduces 1024 delay samples of encoder priming
             is_aac_reencode = (str(oa.get("codec_name")).lower() in ("aac", "mp4a")
                                and str(sa.get("codec_name")).lower() not in ("aac", "mp4a"))
-            priming_sec = (1024.0 / sr_val) if is_aac_reencode else 0.0
+            priming_sec = (AAC_FRAME_SAMPLES / sr_val) if is_aac_reencode else 0.0
+            # MP4 edit lists may already trim encoder delay from decoded frames. Do not
+            # subtract it twice or change the admissible A/V drift.
+            if is_aac_reencode and _aac_priming_already_skipped(out_path, o_a_id, o_a_first, sr_val):
+                priming_sec = 0.0
+            if stop_requested:
+                return "작업 중지 요청됨"
 
             audio_precision = 1.0 / sr_val
             # Offset drift tolerance: video presentation quantization + audio sample precision
@@ -2046,7 +2099,7 @@ def decoded_coverage_fallback(
     source_path: str, out_path: str, src_duration: float, out_duration: float,
     video_streams: List[Dict[str, Any]], out_v_streams: List[Dict[str, Any]],
     audio_streams: List[Dict[str, Any]], out_a_streams: List[Dict[str, Any]],
-    subtitle_streams: List[Dict[str, Any]], source_is_avi: bool = False,
+    subtitle_streams: List[Dict[str, Any]], source_is_avi: bool = False, source_is_asf: bool = False,
     clock_recovery: bool = False, trace_header: bool = True, recovery_plan: Optional[Dict[str, Any]] = None
 ) -> Tuple[Optional[float], str, Optional[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     """Only for a container-duration mismatch: proves from the FULLY DECODED source and output (per-stream video frames,
@@ -2146,7 +2199,8 @@ def decoded_coverage_fallback(
         if clock_recovery:
             # Source block clock may carry bounded jitter/real gaps (retained original only): compare the sample-position -> time
             # mapping of source and output instead of block continuity; the end is checked as the last position of that mapping.
-            problem_s, model = recovery_audio_model(info["s"][0], info["s"][1], sr, float(s_tb))
+            problem_s, model = recovery_audio_model(info["s"][0], info["s"][1], sr, float(s_tb),
+                allow_asf_packed=source_is_asf and sa.get("codec_name") == "wmav2")
             if model is None:
                 return None, f"오디오 스트림 #{i} 원본 {problem_s}", None
             problem_o = recovery_audio_output_problem(model, info["o"][0], info["o"][1], sr, tol, bound)
@@ -2575,7 +2629,7 @@ def verify_output(
     out_path: str, src_duration: float, video_streams: List[Dict[str, Any]], audio_streams: List[Dict[str, Any]],
     subtitle_streams: List[Dict[str, Any]], tag: str, begin: Callable[..., Optional[Callable[[float], None]]],
     source_path: Optional[str] = None, corr: Optional[Dict[str, Any]] = None, source_is_avi: bool = False,
-    clock_recovery: bool = False, recovery_plan: Optional[Dict[str, Any]] = None,
+    source_is_asf: bool = False, clock_recovery: bool = False, recovery_plan: Optional[Dict[str, Any]] = None,
     src_covers: Optional[List[Dict[str, Any]]] = None
 ) -> Tuple[Optional[str], bool, List[Dict[str, Any]], List[Dict[str, Any]], float]:
     """src_covers = the source's attached-picture streams (is_cover_art); they must reappear unchanged in the output (cover_art_problem).
@@ -2620,7 +2674,7 @@ def verify_output(
               + " (원본·결과 전체 디코딩 내용 대조)")
         eff, why, cov_probes = decoded_coverage_fallback(
             source_path, out_path, src_duration, out_duration, video_streams, out_v_streams,
-            audio_streams, out_a_streams, subtitle_streams, source_is_avi=source_is_avi,
+            audio_streams, out_a_streams, subtitle_streams, source_is_avi=source_is_avi, source_is_asf=source_is_asf,
             clock_recovery=clock_recovery, trace_header=dur_mismatch, recovery_plan=recovery_plan)
         if stop_requested:
             return bad("작업 중지 요청됨")
@@ -3251,8 +3305,8 @@ def convert_and_verify_source(
         corr: Dict[str, Any] = {}
         problem, symptom, out_v_streams, out_a_streams, _ = verify_output(
             temp_path, src_duration, video_streams, audio_streams, subtitle_streams, tag, begin, source_path=source_path,
-            corr=corr, source_is_avi=is_avi_source(src_probe), clock_recovery=recovery is not None, recovery_plan=recovery,
-            src_covers=src_covers)
+            corr=corr, source_is_avi=is_avi_source(src_probe), source_is_asf=is_asf_source(src_probe),
+            clock_recovery=recovery is not None, recovery_plan=recovery, src_covers=src_covers)
         if problem:
             timing_symptom = timing_symptom or symptom
             return discard(problem)
@@ -3302,6 +3356,12 @@ def convert_and_verify_source(
         # the repaired clock needs the 1 microsecond encoder time base, not the demuxer's
         args3 = [a for i, a in enumerate(args3) if a != "demux" and not a.startswith("-enc_time_base:v:")] + [
             "-filter:v:0", recovery_video_filter(plan), "-enc_time_base:v:0", "1/1000000"]
+        if is_asf_source(src_probe):
+            # Never start a packed WMA block before the preceding samples finish.
+            # Keep later timestamps (real gaps) and the initial stream offset.
+            for i, stream in enumerate(audio_streams):
+                if stream.get("codec_name") == "wmav2":
+                    args3 += [f"-filter:a:{i}", "asetpts='N/SR/TB+st(0,if(eq(N,0),PTS,max(ld(0),PTS-N/SR/TB)))'"]
         if plan["avi_half_clock"]:
             # Original AAC packets copied untouched (no encoder padding); only their pts/dts/duration are re-stamped on the sample
             # clock: packet N at N x 1024 + first ticks, 1024 ticks long, time base 1/rate (one packet per decoded block, see plan).

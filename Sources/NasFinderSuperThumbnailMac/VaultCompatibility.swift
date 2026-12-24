@@ -222,8 +222,8 @@ enum VaultProcessor {
 
         let claimName = ".claim-" + String(filename.dropLast(".jpg".count))
         let claim = vault.appendingPathComponent(claimName, isDirectory: true)
-        try acquireClaim(at: claim, workerID: workerID)
-        defer { try? fileManager.removeItem(at: claim) }
+        let claimToken = try acquireClaim(at: claim, workerID: workerID)
+        defer { releaseClaim(at: claim, workerID: workerID, token: claimToken) }
 
         if fileManager.fileExists(atPath: destination.path) {
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
@@ -240,12 +240,27 @@ enum VaultProcessor {
         try Task.checkCancellation()
 
         let temporary = vault.appendingPathComponent(".upload-\(UUID().uuidString).tmp")
-        try data.write(to: temporary, options: .atomic)
+        defer { try? fileManager.removeItem(at: temporary) }
+        let published: Bool
         do {
-            try fileManager.moveItem(at: temporary, to: destination)
+            // Atomic temp write + non-overwriting move; transient errors retried only while the same claim is owned.
+            published = try await withTransientRetry { () -> Bool in
+                try verifyClaim(at: claim, workerID: workerID, token: claimToken)
+                if fileManager.fileExists(atPath: destination.path) { return false }
+                try data.write(to: temporary, options: .atomic)
+                try verifyClaim(at: claim, workerID: workerID, token: claimToken)
+                if fileManager.fileExists(atPath: destination.path) { return false }
+                try Task.checkCancellation()
+                try fileManager.moveItem(at: temporary, to: destination)
+                return true
+            }
         } catch {
-            try? fileManager.removeItem(at: temporary)
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
             if !fileManager.fileExists(atPath: destination.path) { throw error }
+            let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            return ProcessingResult(generated: false, alreadyCached: true, thumbnailBytes: size)
+        }
+        if !published {
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
             return ProcessingResult(generated: false, alreadyCached: true, thumbnailBytes: size)
         }
@@ -256,7 +271,41 @@ enum VaultProcessor {
         )
     }
 
-    static func acquireClaim(at claim: URL, workerID: String) throws {
+    /// Throws unless the claim directory still carries this worker's lease token.
+    static func verifyClaim(at claim: URL, workerID: String, token: String) throws {
+        // Read errors propagate so withTransientRetry can retry transient ones.
+        let data = try Data(contentsOf: claim.appendingPathComponent(leaseRecordName))
+        guard let record = try? JSONDecoder().decode(VaultLeaseRecord.self, from: data),
+              record.workerID == workerID, record.token == token,
+              record.expiresAt > Date() else {
+            throw VaultProcessorError.claimUnavailable
+        }
+    }
+
+    /// Removes the claim only if it still carries this worker's own token; never touches another worker's claim.
+    static func releaseClaim(at claim: URL, workerID: String, token: String) {
+        guard let data = try? Data(contentsOf: claim.appendingPathComponent(leaseRecordName)),
+              let record = try? JSONDecoder().decode(VaultLeaseRecord.self, from: data),
+              record.workerID == workerID, record.token == token else { return }
+        try? fileManager.removeItem(at: claim)
+    }
+
+    /// Retries only transient NAS read/write errors (max 3 attempts, short backoff), honoring cancellation.
+    static func withTransientRetry<T>(_ body: () async throws -> T) async throws -> T {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do { return try await body() } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                attempt += 1
+                guard attempt < 3, VideoFrameFallback.isTemporaryReadError(error) else { throw error }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+            }
+        }
+    }
+
+    @discardableResult
+    static func acquireClaim(at claim: URL, workerID: String) throws -> String {
         if fileManager.fileExists(atPath: claim.path) {
             let owner = claim.appendingPathComponent(leaseRecordName)
             if let data = try? Data(contentsOf: owner),
@@ -277,8 +326,8 @@ enum VaultProcessor {
             token: UUID().uuidString,
             expiresAt: Date().addingTimeInterval(leaseLifetime)
         )
-        try JSONEncoder().encode(record)
-            .write(to: claim.appendingPathComponent(leaseRecordName), options: .atomic)
+        try JSONEncoder().encode(record).write(to: claim.appendingPathComponent(leaseRecordName), options: .atomic)
+        return record.token
     }
 
     private static func imageThumbnailData(for url: URL) throws -> Data {
@@ -303,6 +352,21 @@ enum VaultProcessor {
     /// Reused by both the local vault processor and the NAS conversion helper
     /// to generate JPEG thumbnail content for converted videos.
     static func videoThumbnailData(for url: URL) async throws -> Data {
+        let avError: Error
+        do {
+            return try await withTransientRetry { try await avFoundationVideoThumbnailData(for: url) }
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            avError = error
+        }
+        try Task.checkCancellation()
+        if let data = try await VideoFrameFallback.thumbnailData(for: url) {
+            return data
+        }
+        throw avError
+    }
+
+    private static func avFoundationVideoThumbnailData(for url: URL) async throws -> Data {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -556,4 +620,218 @@ struct SuperThumbnailMacPreviewItem: Identifiable, Sendable, Equatable {
     let name: String
     let isFolder: Bool
     let vaultFileURL: URL
+}
+
+/// Safe ffmpeg fallback used only after AVFoundation failed for a video.
+/// Local regular files only, no shell, `file` protocol and a per-extension
+/// demuxer allowlist, bounded runtime/output, cancellation terminates the child.
+enum VideoFrameFallback {
+    static let timeout: TimeInterval = 30
+    static let maxOutputBytes = VaultProcessor.maxThumbnailBytes
+    static let maxDiagnosticBytes = 64 * 1024
+
+    static func isTemporaryReadError(_ error: Error) -> Bool {
+        let transientPOSIX: Set<Int32> = [EIO, EAGAIN, EBUSY, ETIMEDOUT, ESTALE, ENETDOWN, ENETUNREACH, ECONNRESET, EINTR]
+        let transientURL: Set<Int> = [
+            NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+        ]
+        var pending: [NSError] = [error as NSError]
+        var depth = 0
+        while let e = pending.popLast(), depth < 6 {
+            depth += 1
+            if e.domain == NSPOSIXErrorDomain, transientPOSIX.contains(Int32(truncatingIfNeeded: e.code)) { return true }
+            if e.domain == NSURLErrorDomain, transientURL.contains(e.code) { return true }
+            if e.domain == NSCocoaErrorDomain, e.code == NSFileReadUnknownError { return true }
+            if let u = e.userInfo[NSUnderlyingErrorKey] as? NSError { pending.append(u) }
+        }
+        return false
+    }
+
+    private static func demuxers(for ext: String) -> String? {
+        switch ext.lowercased() {
+        case "mkv", "webm": return "matroska"
+        case "mp4", "m4v", "mov", "3gp": return "mov"
+        case "avi": return "avi"
+        case "mpeg", "mpg": return "mpeg"
+        case "ts", "m2ts", "mts": return "mpegts"
+        default: return nil
+        }
+    }
+
+    static func thumbnailData(for url: URL) async throws -> Data? {
+        guard url.isFileURL,
+              let demuxer = demuxers(for: url.pathExtension),
+              let ffmpeg = NASToolEnvironment.detect().ffmpegURL,
+              FileManager.default.isExecutableFile(atPath: ffmpeg.path),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true
+        else { return nil }
+        let input = "file:" + url.standardizedFileURL.path
+
+        func args(_ seconds: Double?) -> [String] {
+            var a = ["-nostdin", "-hide_banner", "-loglevel", seconds == nil ? "info" : "error", "-nostats",
+                     "-protocol_whitelist", "file", "-f", demuxer]
+            if let seconds { a += ["-ss", String(format: "%.3f", seconds)] }
+            a += ["-i", input]
+            if seconds == nil { return a }
+            a += ["-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
+                  "-vf", "scale=\(VaultProcessor.maxPixelSize):\(VaultProcessor.maxPixelSize):force_original_aspect_ratio=decrease",
+                  "-q:v", "3", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
+            return a
+        }
+
+        // Probe duration from the info banner. No output is given, so nothing is
+        // decoded; ffmpeg exits nonzero after printing the banner, which is expected.
+        let probe = try await run(ffmpeg, args(nil), limit: maxDiagnosticBytes, captureStderr: true)
+        let duration = probe.flatMap { parseDuration(String(decoding: $0, as: UTF8.self)) } ?? 0
+        let primaryTime = SuperThumbnailVideoFramePolicy.captureSeconds(
+            durationSeconds: duration, ratio: SuperThumbnailVideoFramePolicy.primaryRatio)
+        var primaryFrame = try await frame(ffmpeg, args(primaryTime))
+        if primaryFrame == nil, primaryTime != 0 { primaryFrame = try await frame(ffmpeg, args(0)) } // seek failed
+        guard let primary = primaryFrame else { return nil }
+        var chosen = primary
+        let primaryBlack = VideoFrameBlackPolicy.isAtLeast50PercentBlack(primary.image)
+        if SuperThumbnailVideoFramePolicy.shouldCaptureRetry(primaryIsBlack: primaryBlack) {
+            let retryTime = SuperThumbnailVideoFramePolicy.captureSeconds(
+                durationSeconds: duration, ratio: SuperThumbnailVideoFramePolicy.retryRatio)
+            try Task.checkCancellation()
+            let retry = try? await frame(ffmpeg, args(retryTime))
+            let selection = SuperThumbnailVideoFramePolicy.selectedFrame(
+                primaryIsBlack: primaryBlack,
+                retryIsBlack: retry.map { VideoFrameBlackPolicy.isAtLeast50PercentBlack($0.image) })
+            if selection == .retry, let retry { chosen = retry }
+        }
+        try Task.checkCancellation()
+        // Re-encode through ImageIO so the stored artifact is a canonical JPEG.
+        let data = try VaultProcessor.jpegData(from: chosen.image, quality: 0.82)
+        guard VaultProcessor.isValidJPEGThumbnail(data) else { return nil }
+        return data
+    }
+
+    private struct Frame { let image: CGImage }
+
+    private static func frame(_ ffmpeg: URL, _ arguments: [String]) async throws -> Frame? {
+        guard let data = try await run(ffmpeg, arguments, limit: maxOutputBytes, captureStderr: false),
+              VaultProcessor.isValidJPEGThumbnail(data),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        return Frame(image: image)
+    }
+
+    static func parseDuration(_ text: String) -> Double? {
+        guard let range = text.range(of: "Duration: ") else { return nil }
+        let parts = text[range.upperBound...].prefix(11).split(separator: ":")
+        guard parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]),
+              let s = Double(parts[2].prefix(5)) else { return nil }
+        let total = h * 3600 + m * 60 + s
+        return total.isFinite && total > 0 ? total : nil
+    }
+
+    /// Bounded pipe reader running on its own thread. It polls with a short
+    /// timeout so it can be stopped without closing the descriptor under it.
+    private final class Reader: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var over = false
+        private var stop = false
+        private let done = DispatchSemaphore(value: 0)
+        private var finished = false
+        private let keepAlive: FileHandle
+        private let fd: Int32
+        private let limit: Int
+        init(handle: FileHandle, limit: Int) { keepAlive = handle; fd = handle.fileDescriptor; self.limit = limit }
+        func start() {
+            let t = Thread { [self] in loop(); done.signal() }
+            t.stackSize = 256 * 1024
+            t.start()
+        }
+        private func loop() {
+            var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                lock.lock(); let stopped = stop; lock.unlock()
+                if stopped { return }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let r = poll(&pfd, 1, 100)
+                if r < 0 { if errno == EINTR { continue }; return }
+                if r == 0 { continue }
+                let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                if n < 0 { if errno == EINTR || errno == EAGAIN { continue }; return }
+                if n == 0 { return } // EOF
+                lock.lock()
+                if data.count + n > limit { over = true; lock.unlock(); return }
+                data.append(chunk, count: n)
+                lock.unlock()
+            }
+        }
+        func requestStop() { lock.lock(); stop = true; lock.unlock() }
+        func waitFinished(timeout: TimeInterval) -> Bool {
+            lock.lock(); let already = finished; lock.unlock()
+            if already { return true }
+            guard done.wait(timeout: .now() + timeout) == .success else { return false }
+            lock.lock(); finished = true; lock.unlock()
+            return true
+        }
+        var isOverflow: Bool { lock.lock(); defer { lock.unlock() }; return over }
+        var snapshot: Data { lock.lock(); defer { lock.unlock() }; return data }
+    }
+
+    /// Runs without a shell. Returns captured stdout (or stderr when
+    /// `captureStderr`), or nil on timeout, overflow, or when no output exists.
+    /// A nonzero exit is accepted only for the stderr probe.
+    private static func run(
+        _ executable: URL, _ arguments: [String], limit: Int, captureStderr: Bool
+    ) async throws -> Data? {
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin"]
+        process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        if captureStderr {
+            process.standardError = pipe
+            process.standardOutput = FileHandle.nullDevice
+        } else {
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+        }
+        let reader = Reader(handle: pipe.fileHandleForReading, limit: limit)
+        do { try process.run() } catch {
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
+            return nil
+        }
+        // Parent must drop its write end so the reader can see EOF.
+        try? pipe.fileHandleForWriting.close()
+        reader.start()
+        let deadline = Date().addingTimeInterval(timeout)
+        var cancelled = false
+        while process.isRunning {
+            if Task.isCancelled { cancelled = true; break }
+            if Date() >= deadline || reader.isOverflow { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if process.isRunning {
+            process.terminate()
+            let grace = Date().addingTimeInterval(2)
+            while process.isRunning, Date() < grace { usleep(20_000) }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+        }
+        // Drain what the exited child left in the pipe (bounded), then stop the reader.
+        if !reader.waitFinished(timeout: 2) {
+            reader.requestStop()
+            // If the thread has not exited, leave the fd open; Reader retains the handle
+            // and it closes on dealloc after the thread ends.
+            if reader.waitFinished(timeout: 1) { try? pipe.fileHandleForReading.close() }
+        } else {
+            try? pipe.fileHandleForReading.close()
+        }
+        if cancelled { throw CancellationError() }
+        if reader.isOverflow { return nil }
+        if !captureStderr, process.terminationStatus != 0 { return nil }
+        let out = reader.snapshot
+        return out.isEmpty ? nil : out
+    }
 }

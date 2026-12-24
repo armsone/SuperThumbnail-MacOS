@@ -159,7 +159,7 @@ struct SuperThumbnailAppContainerView: View {
 
 @MainActor
 final class SuperThumbnailMacModel: ObservableObject {
-    static let shared = SuperThumbnailMacModel()
+    static let shared = SuperThumbnailMacModel(restoreInBackground: true)
 
     @Published var selectedFolder: URL?
     @Published var isRunning = false
@@ -219,10 +219,10 @@ final class SuperThumbnailMacModel: ObservableObject {
     var checkedDataText: String { byteText(checkedSourceBytes) + " / " + byteText(totalSourceBytes) }
     var thumbnailDataText: String { byteText(thumbnailBytes) }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, restoreInBackground: Bool = false) {
         self.defaults = defaults
         restoreConcurrencySettings()
-        restoreLastFolder()
+        restoreLastFolder(inBackground: restoreInBackground)
         observeThermalState()
     }
 
@@ -348,10 +348,25 @@ final class SuperThumbnailMacModel: ObservableObject {
         )
     }
 
-    func restoreLastFolder() {
+    private func restoreLastFolder(inBackground: Bool) {
         guard let path = defaults.string(forKey: "lastSelectedFolder") else { return }
         let url = URL(fileURLWithPath: path, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        // A disconnected WebDAV mount can block even a single stat indefinitely.
+        if inBackground {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard FileManager.default.fileExists(atPath: path) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.selectedFolder == nil, self.jobs.isEmpty, !self.isRunning,
+                          self.defaults.string(forKey: "lastSelectedFolder") == path else { return }
+                    self.applyRestoredFolder(url)
+                }
+            }
+        } else if FileManager.default.fileExists(atPath: path) {
+            applyRestoredFolder(url)
+        }
+    }
+
+    private func applyRestoredFolder(_ url: URL) {
         selectedFolder = url
         hasPendingResume = true
         currentName = "‘\(url.lastPathComponent)’ 폴더를 다시 선택했습니다."
