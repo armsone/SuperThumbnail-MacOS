@@ -11,6 +11,8 @@ struct NasFinderSuperThumbnailMacApp: App {
     @StateObject private var updateController: UpdateController
 
     init() {
+        // 저장한 테마를 첫 화면이 그려지기 전에 적용한다.
+        _ = ByungkiThemeStore.shared
         // 업데이트 설치 보류 판단은 창 표시와 무관해야 하므로 앱 생성 시점에 작업 상태 관찰을 연결한다.
         let model = SuperThumbnailMacModel.shared
         let helper = NASHelperCoordinator()
@@ -104,6 +106,9 @@ struct SuperThumbnailAppContainerView: View {
     @ObservedObject var helperCoordinator: NASHelperCoordinator
     @ObservedObject var localCoordinator: LocalConversionCoordinator
     @AppStorage("macSuperThumbnail.selectedMode") private var selectedMode: SuperThumbnailAppMode = .thumbnail
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+
+    private var palette: ByungkiPalette { theme.palette }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -118,6 +123,10 @@ struct SuperThumbnailAppContainerView: View {
 
                 Spacer()
 
+                if selectedMode == .thumbnail {
+                    ByungkiThemeButton()
+                }
+
                 if selectedMode == .nasHelper {
                     if localCoordinator.isRunning {
                         HStack(spacing: 6) {
@@ -131,7 +140,7 @@ struct SuperThumbnailAppContainerView: View {
                     } else if helperCoordinator.runState.isRunning {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(Color.orange)
+                                .fill(palette.warn)
                                 .frame(width: 7, height: 7)
                             Text(helperCoordinator.activeAttemptDetails.isEmpty ? "영상 준비 중" : "영상 처리 중")
                                 .font(.caption)
@@ -143,7 +152,7 @@ struct SuperThumbnailAppContainerView: View {
             .padding(.horizontal, 28)
             .padding(.top, 12)
             .padding(.bottom, 10)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(palette.bg)
 
             Divider()
 
@@ -154,6 +163,8 @@ struct SuperThumbnailAppContainerView: View {
                 VideoConversionView(coordinator: localCoordinator, helperCoordinator: helperCoordinator)
             }
         }
+        .byungkiThemed(palette)
+        .background(palette.bg)
     }
 }
 
@@ -916,6 +927,15 @@ struct SuperThumbnailMacView: View {
     @State private var isHoveringResizeHandle = false
     @FocusState private var isResizeHandleFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+
+    private var palette: ByungkiPalette { theme.palette }
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 16)
+            .fill(palette.card)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -941,7 +961,8 @@ struct SuperThumbnailMacView: View {
             }
             footer
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .byungkiThemed(palette)
+        .background(palette.bg)
         .alert("수퍼썸네일을 처음부터 다시 만들까요?", isPresented: $isConfirmingFresh) {
             Button("새로하기", role: .destructive) {
                 model.startFresh()
@@ -1015,7 +1036,7 @@ struct SuperThumbnailMacView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
         .fixedSize()
         .help(concurrencyHelpText)
     }
@@ -1024,7 +1045,7 @@ struct SuperThumbnailMacView: View {
         HStack(spacing: 14) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(.blue)
+                .foregroundStyle(palette.accent)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("NasFinder").font(.title2.bold())
@@ -1038,7 +1059,7 @@ struct SuperThumbnailMacView: View {
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 22)
-        .background(.bar)
+        .background(palette.card)
     }
 
     private var folderCard: some View {
@@ -1060,7 +1081,7 @@ struct SuperThumbnailMacView: View {
             }
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
     }
 
     private var queueCard: some View {
@@ -1083,7 +1104,7 @@ struct SuperThumbnailMacView: View {
             }
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
     }
 
     private func jobRow(_ job: SuperThumbnailJob) -> some View {
@@ -1091,7 +1112,7 @@ struct SuperThumbnailMacView: View {
         let isSelected = job.folderURL.standardizedFileURL == model.selectedFolder?.standardizedFileURL
         return HStack(spacing: 12) {
             Image(systemName: job.isFresh ? "sparkles.rectangle.stack" : "folder.fill")
-                .foregroundStyle(isActive ? .blue : .secondary)
+                .foregroundStyle(isActive ? palette.accent : palette.text2)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(job.folderName)
@@ -1100,10 +1121,10 @@ struct SuperThumbnailMacView: View {
                     if job.isFresh {
                         Text("새로하기")
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(palette.warn)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.12), in: Capsule())
+                            .background(palette.warnSoft, in: Capsule())
                     }
                 }
                 Text(job.folderURL.path)
@@ -1134,7 +1155,7 @@ struct SuperThumbnailMacView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(isActive ? Color.accentColor.opacity(0.1) : (isSelected ? Color.primary.opacity(0.04) : Color.clear))
+                .fill(isActive ? palette.accentSoft : (isSelected ? palette.surface2 : Color.clear))
         )
     }
 
@@ -1150,11 +1171,11 @@ struct SuperThumbnailMacView: View {
                     .controlSize(.mini)
                 Text("\(job.completedCount)/\(job.totalCount)")
                     .font(.caption2.monospacedDigit().bold())
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(palette.accent)
             case .paused:
                 Text("일시정지")
                     .font(.caption2.bold())
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(palette.warn)
             case .completed:
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -1167,10 +1188,10 @@ struct SuperThumbnailMacView: View {
                     .foregroundStyle(.secondary)
             case .failed:
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(palette.danger)
                 Text("실패")
                     .font(.caption2.bold())
-                    .foregroundStyle(.red)
+                    .foregroundStyle(palette.danger)
             }
         }
     }
@@ -1180,7 +1201,7 @@ struct SuperThumbnailMacView: View {
             HStack {
                 Label("보관본 정리 중", systemImage: "trash.circle.fill")
                     .font(.title2.bold())
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(palette.warn)
                 Spacer()
                 if model.cleanupPhase.isDeterminate {
                     Text(model.cleanupPhase.countText)
@@ -1190,12 +1211,12 @@ struct SuperThumbnailMacView: View {
             if model.cleanupPhase.isDeterminate {
                 ProgressView(value: model.cleanupPhase.fractionCompleted)
                     .progressViewStyle(.linear)
-                    .tint(.orange)
+                    .tint(palette.warn)
                     .scaleEffect(y: 1.6)
             } else {
                 ProgressView()
                     .progressViewStyle(.linear)
-                    .tint(.orange)
+                    .tint(palette.warn)
                     .scaleEffect(y: 1.6)
             }
             Text(model.cleanupPhase.activityText)
@@ -1204,7 +1225,7 @@ struct SuperThumbnailMacView: View {
                 .lineLimit(1)
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("기존 보관본 정리 진행")
         .accessibilityValue(model.cleanupPhase.accessibilityValueText)
@@ -1216,12 +1237,12 @@ struct SuperThumbnailMacView: View {
                 MediaDiscoverySearchingIndicator()
                 Text(MediaDiscoveryPhase.titleText)
                     .font(.title.bold())
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(palette.accent)
                 Spacer()
             }
             ProgressView()
                 .progressViewStyle(.linear)
-                .tint(.blue)
+                .tint(palette.accent)
                 .scaleEffect(y: 1.6)
             HStack(spacing: 12) {
                 Text(model.discoveryPhase.activityText)
@@ -1240,7 +1261,7 @@ struct SuperThumbnailMacView: View {
             }
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(model.discoveryPhase.accessibilityLabelText)
         .accessibilityValue(model.discoveryPhase.accessibilityValueText(with: model.discoveryCounts))
@@ -1273,7 +1294,7 @@ struct SuperThumbnailMacView: View {
             }
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
     }
 
     private func previewCard(availableHeight: CGFloat) -> some View {
@@ -1327,24 +1348,24 @@ struct SuperThumbnailMacView: View {
             }
         }
         .padding(20)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        .background(cardBackground)
     }
 
     private func previewResizeHandle(height: CGFloat, availableHeight: CGFloat) -> some View {
         let isActive = dragStartHeight != nil || isHoveringResizeHandle || isResizeHandleFocused
         return HStack(spacing: 10) {
             Rectangle()
-                .fill(Color.primary.opacity(0.08))
+                .fill(palette.border2)
                 .frame(height: 1)
             Capsule()
-                .fill(isActive ? Color.accentColor : Color.secondary.opacity(0.7))
+                .fill(isActive ? palette.accent : palette.muted)
                 .frame(width: 48, height: 5)
             Text("드래그해 크기 조절")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize()
             Rectangle()
-                .fill(Color.primary.opacity(0.08))
+                .fill(palette.border2)
                 .frame(height: 1)
         }
         .frame(maxWidth: .infinity)
@@ -1352,11 +1373,11 @@ struct SuperThumbnailMacView: View {
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isActive ? Color.accentColor.opacity(0.08) : .clear)
+                .fill(isActive ? palette.accentSoft : .clear)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color.accentColor.opacity(isResizeHandleFocused ? 0.8 : 0), lineWidth: 2)
+                .stroke(palette.accent.opacity(isResizeHandleFocused ? 0.8 : 0), lineWidth: 2)
         )
         .onHover { hovering in
             isHoveringResizeHandle = hovering
@@ -1477,10 +1498,7 @@ struct SuperThumbnailMacView: View {
             .frame(height: height)
             .background(
                 LinearGradient(
-                    colors: [
-                        Color(nsColor: .underPageBackgroundColor),
-                        Color(nsColor: .windowBackgroundColor).opacity(0.6),
-                    ],
+                    colors: [palette.surface2, palette.surface],
                     startPoint: .top,
                     endPoint: .bottom
                 ),
@@ -1488,7 +1506,7 @@ struct SuperThumbnailMacView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                    .stroke(palette.border, lineWidth: 1)
             )
             .onChange(of: items.first?.id) { _, newest in
                 guard let newest else { return }
@@ -1539,7 +1557,7 @@ struct SuperThumbnailMacView: View {
                     .accessibilityHint("선택한 폴더의 기존 .NasFinder-Vault를 삭제하고 처음부터 다시 만듭니다.")
                 }
                 Button(model.hasPendingResume ? "이어하기" : "수퍼썸네일 만들기", action: model.start)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ByungkiProminentButtonStyle(palette: palette))
                     .controlSize(.large)
                     .disabled((model.selectedFolder == nil && !model.jobs.contains(where: { !$0.status.isTerminal })) || model.isRunning)
                     .accessibilityLabel(model.hasPendingResume ? "이어하기" : "수퍼썸네일 만들기")
@@ -1547,7 +1565,7 @@ struct SuperThumbnailMacView: View {
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 18)
-        .background(.bar)
+        .background(palette.card)
     }
 }
 
@@ -1555,6 +1573,9 @@ struct SuperThumbnailMacView: View {
 struct MediaDiscoverySearchingIndicator: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isSweeping = false
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+
+    private var palette: ByungkiPalette { theme.palette }
 
     var body: some View {
         Group {
@@ -1565,15 +1586,15 @@ struct MediaDiscoverySearchingIndicator: View {
             } else {
                 ZStack {
                     Circle()
-                        .stroke(Color.blue.opacity(0.25), lineWidth: 3)
+                        .stroke(palette.accent.opacity(0.25), lineWidth: 3)
                     Circle()
                         .trim(from: 0, to: 0.3)
-                        .stroke(Color.blue, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .stroke(palette.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                         .rotationEffect(.degrees(isSweeping ? 360 : 0))
                         .animation(.linear(duration: 1.2).repeatForever(autoreverses: false), value: isSweeping)
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(palette.accent)
                 }
                 .onAppear { isSweeping = true }
                 .onDisappear { isSweeping = false }
@@ -1589,6 +1610,7 @@ struct MacThumbnailCard: View {
     var index = 0
     var totalCount = 1
     var baseSide: CGFloat = 112
+    @ObservedObject private var theme = ByungkiThemeStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isNewest: Bool { index == 0 }
@@ -1608,7 +1630,7 @@ struct MacThumbnailCard: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(
-                            isNewest ? Color.accentColor.opacity(0.7) : Color.white.opacity(0.55),
+                            isNewest ? theme.palette.accent.opacity(0.7) : theme.palette.border2,
                             lineWidth: isNewest ? 1.5 : 1
                         )
                 )
@@ -1616,9 +1638,9 @@ struct MacThumbnailCard: View {
                 if item.isFolder {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.palette.onAccent)
                         .padding(3)
-                        .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 4))
+                        .background(theme.palette.accent, in: RoundedRectangle(cornerRadius: 4))
                         .padding(4)
                         .accessibilityLabel("폴더")
                 }

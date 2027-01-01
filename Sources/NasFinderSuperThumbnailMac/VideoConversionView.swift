@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 /// Features & Contract Compliance:
 /// - Matches SuperThumbnailMacView native macOS layout and style (neutral gray cards, full-width bar header/footer).
 /// - Wires long-lived `LocalConversionCoordinator` with on-demand discovery.
-/// - Adheres to 5 Byungki-style themes (auto, light, friday, jarvis, ultron) with 0.5s long-press selection; AUTO uses native system semantic colors.
+/// - Adheres to 4 Byungki-style themes (auto, light, night, ultron) with 0.5s long-press selection; AUTO follows the device's light/dark mode (light/night).
 /// - Concurrency controls bounded to 1...4, matching thumbnail +/- reference.
 /// - Truthful cumulative counters (discovered, completed, in-progress, failed, skipped); indefinite indicator during traversal.
 /// - Selected folder management with multiple-folder NSOpenPanel and local volume eligibility verification.
@@ -18,97 +18,42 @@ struct VideoConversionView: View {
     @ObservedObject var coordinator: LocalConversionCoordinator
     @ObservedObject var helperCoordinator: NASHelperCoordinator
 
-    @AppStorage("byungki_style_theme") private var savedThemeRaw: String = ByungkiThemeID.auto.rawValue
-    @Environment(\.colorScheme) private var systemColorScheme
-    @State private var showingThemePicker = false
-    @State private var isLongPressActive = false
+    @ObservedObject private var theme = ByungkiThemeStore.shared
     @State private var showingVideoSettings = false
     @State private var showingHistorySheet = false
     @State private var recoveryDetailsExpanded = false
 
     // MARK: - Computed Theme & Palette
 
-    private var currentThemeID: ByungkiThemeID {
-        if savedThemeRaw == "medium" {
-            return .light
-        } else if savedThemeRaw == "dark" {
-            return .jarvis
-        }
-        return ByungkiThemeID(rawValue: savedThemeRaw) ?? .auto
-    }
+    private var palette: ByungkiPalette { theme.palette }
 
-    private var palette: ByungkiPalette {
-        ByungkiPalette.palette(for: currentThemeID, colorScheme: systemColorScheme)
-    }
-
-    private var isAutoTheme: Bool {
-        currentThemeID == .auto
-    }
-
-    private var primaryColor: Color {
-        isAutoTheme ? .primary : palette.text
-    }
-
-    private var secondaryColor: Color {
-        isAutoTheme ? .secondary : palette.text2
-    }
-
-    private var accentColor: Color {
-        isAutoTheme ? .blue : palette.accent
-    }
-
-    private var accentSoftColor: Color {
-        isAutoTheme ? Color.blue.opacity(0.12) : palette.accentSoft
-    }
-
-    private var dangerColor: Color {
-        isAutoTheme ? .red : palette.danger
-    }
-
-    private var dangerSoftColor: Color {
-        isAutoTheme ? Color.red.opacity(0.12) : palette.dangerSoft
-    }
-
-    private var warnColor: Color {
-        isAutoTheme ? .orange : palette.warn
-    }
-
-    private var warnSoftColor: Color {
-        isAutoTheme ? Color.orange.opacity(0.12) : palette.warnSoft
-    }
+    private var primaryColor: Color { palette.text }
+    private var secondaryColor: Color { palette.text2 }
+    private var accentColor: Color { palette.accent }
+    private var accentSoftColor: Color { palette.accentSoft }
+    private var dangerColor: Color { palette.danger }
+    private var dangerSoftColor: Color { palette.dangerSoft }
+    private var warnColor: Color { palette.warn }
+    private var warnSoftColor: Color { palette.warnSoft }
 
     @ViewBuilder
     private var cardBackground: some View {
-        if isAutoTheme {
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.quaternary)
-        } else {
-            RoundedRectangle(cornerRadius: 16)
-                .fill(palette.card)
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
-        }
+        RoundedRectangle(cornerRadius: 16)
+            .fill(palette.card)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
     }
 
     @ViewBuilder
     private var rowBackground: some View {
-        if isAutoTheme {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.primary.opacity(0.04))
-        } else {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(palette.surface)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border2, lineWidth: 0.5))
-        }
+        RoundedRectangle(cornerRadius: 8)
+            .fill(palette.surface)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border2, lineWidth: 0.5))
     }
 
     @ViewBuilder
     private var headerFooterBackground: some View {
-        if isAutoTheme {
-            Rectangle().fill(.bar)
-        } else {
-            Rectangle().fill(palette.card)
-                .overlay(Rectangle().stroke(palette.border, lineWidth: 1))
-        }
+        Rectangle().fill(palette.card)
+            .overlay(Rectangle().stroke(palette.border, lineWidth: 1))
     }
 
     private var isGatedByNASHelper: Bool {
@@ -203,15 +148,14 @@ struct VideoConversionView: View {
 
             footer
         }
-        .background(isAutoTheme ? Color(nsColor: .windowBackgroundColor) : palette.bg)
-        .preferredColorScheme(isAutoTheme ? nil : (currentThemeID == .light || currentThemeID == .friday ? .light : .dark))
+        .byungkiThemed(palette)
+        .background(palette.bg)
         .sheet(isPresented: $showingVideoSettings) {
-            NASHelperDetailsSheet(coordinator: helperCoordinator, palette: palette, isPresented: $showingVideoSettings)
+            NASHelperDetailsSheet(coordinator: helperCoordinator, isPresented: $showingVideoSettings)
         }
         .sheet(isPresented: $showingHistorySheet) {
             VideoConversionHistorySheet(
                 coordinator: coordinator,
-                palette: palette,
                 isPresented: $showingHistorySheet
             )
         }
@@ -254,7 +198,7 @@ struct VideoConversionView: View {
 
             Spacer()
 
-            themeToggleButton
+            ByungkiThemeButton()
 
             Button {
                 showingHistorySheet = true
@@ -285,86 +229,6 @@ struct VideoConversionView: View {
         .padding(.horizontal, 28)
         .padding(.vertical, 22)
         .background(headerFooterBackground)
-    }
-
-    // MARK: - Theme Toggle (Tap = cycle, 0.5s long-press = menu)
-
-    private var themeToggleButton: some View {
-        Button {
-            if !isLongPressActive {
-                savedThemeRaw = currentThemeID.next.rawValue
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: currentThemeID.iconName)
-                    .font(.caption)
-                Text(currentThemeID.displayName)
-                    .font(.caption2.bold())
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .foregroundStyle(secondaryColor)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.5)
-                .onEnded { _ in
-                    isLongPressActive = true
-                    showingThemePicker = true
-                }
-        )
-        .popover(isPresented: $showingThemePicker, arrowEdge: .bottom) {
-            themePickerPopover
-        }
-        .help("테마 변경 (클릭: 순환, 길게 누르기: 메뉴)")
-    }
-
-    private var themePickerPopover: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("병기스타일 테마")
-                .font(.caption2.bold())
-                .foregroundStyle(secondaryColor)
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-
-            Divider()
-
-            ForEach(ByungkiThemeID.allCases) { theme in
-                Button {
-                    savedThemeRaw = theme.rawValue
-                    showingThemePicker = false
-                    isLongPressActive = false
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: theme.iconName)
-                            .font(.caption)
-                            .frame(width: 16)
-                            .foregroundStyle(theme == currentThemeID ? accentColor : secondaryColor)
-
-                        Text(theme.displayName)
-                            .font(.caption)
-                            .foregroundStyle(primaryColor)
-
-                        Spacer()
-
-                        if theme == currentThemeID {
-                            Image(systemName: "checkmark")
-                                .font(.caption.bold())
-                                .foregroundStyle(accentColor)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(theme == currentThemeID ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(6)
-        .frame(width: 160)
-        .background(isAutoTheme ? Color(nsColor: .windowBackgroundColor) : palette.card)
     }
 
     // MARK: - Concurrency Controls (1...4)
@@ -410,7 +274,7 @@ struct VideoConversionView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
         .fixedSize()
         .help("동시에 인코딩할 영상 개수 (1~4개)")
     }
@@ -435,11 +299,7 @@ struct VideoConversionView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(accentSoftColor, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    isAutoTheme
-                        ? nil
-                        : RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.3), lineWidth: 1)
-                )
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.3), lineWidth: 1))
             } else if let notice = coordinator.recoveryNotice {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 8) {
@@ -475,11 +335,7 @@ struct VideoConversionView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(accentSoftColor, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    isAutoTheme
-                        ? nil
-                        : RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.3), lineWidth: 1)
-                )
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.3), lineWidth: 1))
             }
 
             if let loadNotice = coordinator.historyLoadNotice {
@@ -1149,7 +1005,7 @@ struct VideoConversionView: View {
                             helperCoordinator.resumeHelper()
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ByungkiProminentButtonStyle(palette: palette))
                     .controlSize(.large)
                     .accessibilityLabel("변환 재개")
 
@@ -1168,7 +1024,7 @@ struct VideoConversionView: View {
                     Button(coordinator.isRecovering ? "준비 중…" : "변환 시작") {
                         startUnifiedConversion()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ByungkiProminentButtonStyle(palette: palette))
                     .controlSize(.large)
                     .disabled(!canStartAny || coordinator.isRecovering)
                     .help(startHelpText)
@@ -1216,8 +1072,10 @@ struct VideoConversionView: View {
 
 struct VideoConversionHistorySheet: View {
     @ObservedObject var coordinator: LocalConversionCoordinator
-    let palette: ByungkiPalette
     @Binding var isPresented: Bool
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+
+    private var palette: ByungkiPalette { theme.palette }
 
     @State private var filterSelection: HistoryFilter = .all
     @State private var searchText: String = ""
@@ -1434,6 +1292,7 @@ struct VideoConversionHistorySheet: View {
             .background(palette.card)
         }
         .frame(minWidth: 700, idealWidth: 760, minHeight: 500, idealHeight: 560)
+        .byungkiThemed(palette)
         .background(palette.bg)
     }
 

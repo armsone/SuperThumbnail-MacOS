@@ -1,24 +1,34 @@
+import AppKit
+import Combine
+import Foundation
 import SwiftUI
 
 // MARK: - Byungki-Style Theme Definitions & Palette Tokens
 
-/// Supported Byungki-style 5 themes.
-/// Order: auto -> light -> friday -> jarvis -> ultron -> auto.
+/// Supported Byungki-style 4 themes.
+/// Tap order: auto -> light -> night -> ultron -> light.
 enum ByungkiThemeID: String, CaseIterable, Identifiable {
     case auto = "auto"
     case light = "light"
-    case friday = "friday"
-    case jarvis = "jarvis"
+    case night = "night"
     case ultron = "ultron"
 
     var id: String { rawValue }
+
+    /// Reads a saved value, mapping IDs written by earlier versions.
+    static func migrating(_ stored: String?) -> ByungkiThemeID {
+        switch stored {
+        case "friday", "medium": return .light
+        case "jarvis", "dark": return .night
+        default: return stored.flatMap(ByungkiThemeID.init(rawValue:)) ?? .auto
+        }
+    }
 
     var displayName: String {
         switch self {
         case .auto: return "자동"
         case .light: return "라이트"
-        case .friday: return "프라이데이"
-        case .jarvis: return "자비스"
+        case .night: return "나이트"
         case .ultron: return "울트론"
         }
     }
@@ -27,8 +37,7 @@ enum ByungkiThemeID: String, CaseIterable, Identifiable {
         switch self {
         case .auto: return "circle.lefthalf.filled"
         case .light: return "sun.max.fill"
-        case .friday: return "shield.lefthalf.filled"
-        case .jarvis: return "waveform.circle"
+        case .night: return "moon.fill"
         case .ultron: return "bolt.shield.fill"
         }
     }
@@ -36,10 +45,9 @@ enum ByungkiThemeID: String, CaseIterable, Identifiable {
     var next: ByungkiThemeID {
         switch self {
         case .auto: return .light
-        case .light: return .friday
-        case .friday: return .jarvis
-        case .jarvis: return .ultron
-        case .ultron: return .auto
+        case .light: return .night
+        case .night: return .ultron
+        case .ultron: return .light
         }
     }
 }
@@ -65,48 +73,25 @@ struct ByungkiPalette {
     let danger: Color
     let dangerSoft: Color
 
-    static func palette(for id: ByungkiThemeID, colorScheme: ColorScheme) -> ByungkiPalette {
-        let activeID: ByungkiThemeID
-        if id == .auto {
-            activeID = (colorScheme == .dark) ? .jarvis : .light
-        } else {
-            activeID = id
-        }
+    /// Resolves `auto` from the device's light/dark mode. Explicit themes are unchanged.
+    static func resolvedID(for id: ByungkiThemeID, systemIsDark: Bool) -> ByungkiThemeID {
+        guard id == .auto else { return id }
+        return systemIsDark ? .night : .light
+    }
 
-        switch activeID {
+    /// `id` is a resolved theme; the store never passes `auto`.
+    static func palette(for id: ByungkiThemeID) -> ByungkiPalette {
+        switch id {
         case .auto, .light:
             return lightPalette
-        case .friday:
-            return fridayPalette
-        case .jarvis:
-            return jarvisPalette
+        case .night:
+            return nightPalette
         case .ultron:
             return ultronPalette
         }
     }
 
     static let lightPalette = ByungkiPalette(
-        bg: Color(hex: 0xf5f4f0),
-        card: Color(hex: 0xfbfaf7),
-        surface: Color(hex: 0xffffff),
-        surface2: Color(hex: 0xecebe4),
-        text: Color(hex: 0x1f211c),
-        text2: Color(hex: 0x4a4c44),
-        muted: Color(hex: 0x666860),
-        border: Color(hex: 0xe2dfd5),
-        border2: Color(hex: 0xd0cdc0),
-        accent: Color(hex: 0x5c6b3c),
-        accentStrong: Color(hex: 0x46532c),
-        accentSoft: Color(hex: 0xe8ebdb),
-        onAccent: Color(hex: 0xffffff),
-        warn: Color(hex: 0x9c5415),
-        warnSoft: Color(hex: 0xf7e9d8),
-        warnInk: Color(hex: 0x6d3c10),
-        danger: Color(hex: 0x9c3b2a),
-        dangerSoft: Color(hex: 0xf6e3de)
-    )
-
-    static let fridayPalette = ByungkiPalette(
         bg: Color(hex: 0xf7efe3),
         card: Color(hex: 0xfffaf1),
         surface: Color(hex: 0xfffdf8),
@@ -127,7 +112,7 @@ struct ByungkiPalette {
         dangerSoft: Color(hex: 0xf8dce4)
     )
 
-    static let jarvisPalette = ByungkiPalette(
+    static let nightPalette = ByungkiPalette(
         bg: Color(hex: 0x0c1420),
         card: Color(hex: 0x121c2b),
         surface: Color(hex: 0x162337),
@@ -182,6 +167,236 @@ private extension Color {
     }
 }
 
+// MARK: - Theme State (saved choice + palette applied right now)
+
+/// Single owner of the theme choice. `auto` follows the device's light/dark mode: at launch,
+/// as soon as it changes while the app runs, and again after activation or wake.
+@MainActor
+final class ByungkiThemeStore: ObservableObject {
+    static let storageKey = "byungki_style_theme"
+    static let shared = ByungkiThemeStore()
+
+    /// The saved choice, which may be `auto`.
+    @Published private(set) var selection: ByungkiThemeID
+    /// The palette on screen; never `auto`.
+    @Published private(set) var applied: ByungkiThemeID
+
+    var palette: ByungkiPalette { ByungkiPalette.palette(for: applied) }
+
+    private let defaults: UserDefaults
+    private let systemIsDark: @MainActor () -> Bool
+    private let applyAppearance: @MainActor (ByungkiThemeID) -> Void
+    private var observers: Set<AnyCancellable> = []
+
+    init(
+        defaults: UserDefaults = .standard,
+        systemIsDark: @escaping @MainActor () -> Bool = { @MainActor in ByungkiThemeStore.applicationIsDark() },
+        applyAppearance: @escaping @MainActor (ByungkiThemeID) -> Void = { @MainActor theme in ByungkiThemeStore.applyToApplication(theme) }
+    ) {
+        self.defaults = defaults
+        self.systemIsDark = systemIsDark
+        self.applyAppearance = applyAppearance
+
+        let stored = defaults.string(forKey: Self.storageKey)
+        let selection = ByungkiThemeID.migrating(stored)
+        if let stored, stored != selection.rawValue {
+            defaults.set(selection.rawValue, forKey: Self.storageKey)
+        }
+        self.selection = selection
+        // Release any forced appearance before reading, so it is never mistaken for the device's.
+        applyAppearance(selection)
+        self.applied = ByungkiPalette.resolvedID(for: selection, systemIsDark: systemIsDark())
+
+        let center = NotificationCenter.default
+        Publishers.MergeMany(
+            center.publisher(for: NSApplication.didBecomeActiveNotification),
+            NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.refresh() }
+        .store(in: &observers)
+
+        // Without a forced appearance this changes together with the device's light/dark mode.
+        NSApplication.shared.publisher(for: \.effectiveAppearance)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &observers)
+    }
+
+    func select(_ theme: ByungkiThemeID) {
+        selection = theme
+        defaults.set(theme.rawValue, forKey: Self.storageKey)
+        refresh()
+    }
+
+    func cycle() {
+        select(selection.next)
+    }
+
+    func refresh() {
+        applyAppearance(selection)
+        let resolved = ByungkiPalette.resolvedID(for: selection, systemIsDark: systemIsDark())
+        if resolved != applied {
+            applied = resolved
+        }
+    }
+
+    /// Covers windows, sheets, popovers, alerts and panels. `auto` forces nothing and inherits
+    /// the device's mode. Unchanged values are skipped so the observation above cannot loop.
+    static func applyToApplication(_ selection: ByungkiThemeID) {
+        let forced: NSAppearance.Name? = selection == .auto ? nil : (selection == .light ? .aqua : .darkAqua)
+        guard NSApplication.shared.appearance?.name != forced else { return }
+        NSApplication.shared.appearance = forced.flatMap { NSAppearance(named: $0) }
+    }
+
+    /// The device's mode while `auto` is selected (no forced appearance).
+    static func applicationIsDark() -> Bool {
+        NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+}
+
+// MARK: - Shared Theme Styling
+
+extension View {
+    /// Maps SwiftUI's primary/secondary/tertiary styles and control tint to the palette.
+    func byungkiThemed(_ palette: ByungkiPalette) -> some View {
+        foregroundStyle(palette.text, palette.text2, palette.muted)
+            .tint(palette.accent)
+    }
+}
+
+/// Prominent action button that keeps `onAccent` text readable on every accent.
+struct ByungkiProminentButtonStyle: ButtonStyle {
+    let palette: ByungkiPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(isEnabled ? palette.onAccent : palette.muted)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(isEnabled ? palette.accent : palette.surface2, in: RoundedRectangle(cornerRadius: 7))
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Theme Button (tap = cycle, 0.5s long-press = menu)
+
+struct ByungkiThemeButton: View {
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+    @State private var showingThemePicker = false
+    @State private var isLongPressActive = false
+
+    private var palette: ByungkiPalette { theme.palette }
+
+    var body: some View {
+        Button {
+            // The release that ends a long press must not also cycle.
+            if isLongPressActive {
+                isLongPressActive = false
+                return
+            }
+            theme.cycle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: theme.selection.iconName)
+                    .font(.caption.bold())
+                    .foregroundStyle(palette.accent)
+                Text(theme.selection.displayName)
+                    .font(.caption.bold())
+                    .foregroundStyle(palette.text)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.5)
+                .onEnded { _ in
+                    isLongPressActive = true
+                    showingThemePicker = true
+                }
+        )
+        .accessibilityLabel("병기스타일 테마: \(theme.selection.displayName) (누르면 \(theme.selection.next.displayName), 길게 누르면 목록)")
+        .accessibilityValue(theme.selection.displayName)
+        .accessibilityAction(named: "테마 목록 열기") { showingThemePicker = true }
+        .help("테마 변경: 현재 \(theme.selection.displayName) (클릭: 순환 변경, 길게 누르기 또는 우클릭: 목록 선택)")
+        .contextMenu {
+            ForEach(ByungkiThemeID.allCases) { item in
+                Button {
+                    theme.select(item)
+                } label: {
+                    HStack {
+                        Text(item.displayName)
+                        if theme.selection == item {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        }
+        .popover(isPresented: $showingThemePicker, arrowEdge: .bottom) {
+            themePickerPopover
+        }
+        .onChange(of: showingThemePicker) { _, isShowing in
+            // Closing the menu without choosing must not swallow the next tap.
+            if !isShowing { isLongPressActive = false }
+        }
+    }
+
+    private var themePickerPopover: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("병기스타일 테마")
+                .font(.caption2.bold())
+                .foregroundStyle(palette.muted)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+
+            Divider()
+
+            ForEach(ByungkiThemeID.allCases) { item in
+                Button {
+                    theme.select(item)
+                    showingThemePicker = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: item.iconName)
+                            .font(.caption)
+                            .frame(width: 16)
+                            .foregroundStyle(item == theme.selection ? palette.accent : palette.text2)
+
+                        Text(item.displayName)
+                            .font(.caption)
+                            .foregroundStyle(palette.text)
+
+                        Spacer()
+
+                        if item == theme.selection {
+                            Image(systemName: "checkmark")
+                                .font(.caption.bold())
+                                .foregroundStyle(palette.accent)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(item == theme.selection ? palette.surface2 : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(item == theme.selection ? .isSelected : [])
+            }
+        }
+        .padding(6)
+        .frame(width: 160)
+        .background(palette.card)
+    }
+}
+
 // MARK: - Visual State Classification (3-Second Glance Support)
 
 private enum HelperVisualState {
@@ -212,26 +427,12 @@ struct NASHelperView: View {
     @ObservedObject var coordinator: NASHelperCoordinator
     var localCoordinator: LocalConversionCoordinator? = nil
 
-    @AppStorage("byungki_style_theme") private var savedThemeRaw: String = ByungkiThemeID.auto.rawValue
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var theme = ByungkiThemeStore.shared
     @State private var showingDetailsSheet = false
-    @State private var showingThemePicker = false
-    @State private var isLongPressActive = false
 
     // MARK: - Computed Theme & Visual State
 
-    private var currentThemeID: ByungkiThemeID {
-        if savedThemeRaw == "medium" {
-            return .light
-        } else if savedThemeRaw == "dark" {
-            return .jarvis
-        }
-        return ByungkiThemeID(rawValue: savedThemeRaw) ?? .auto
-    }
-
-    private var palette: ByungkiPalette {
-        ByungkiPalette.palette(for: currentThemeID, colorScheme: systemColorScheme)
-    }
+    private var palette: ByungkiPalette { theme.palette }
 
     private var currentVisualState: HelperVisualState {
         if coordinator.needsManualRestart {
@@ -300,9 +501,10 @@ struct NASHelperView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .byungkiThemed(palette)
         .background(palette.bg)
         .sheet(isPresented: $showingDetailsSheet) {
-            NASHelperDetailsSheet(coordinator: coordinator, palette: palette, isPresented: $showingDetailsSheet)
+            NASHelperDetailsSheet(coordinator: coordinator, isPresented: $showingDetailsSheet)
         }
     }
 
@@ -328,7 +530,7 @@ struct NASHelperView: View {
             Spacer()
 
             // Theme Cycle / Long-Press Selection
-            themeButton
+            ByungkiThemeButton()
 
             // Concurrency Stepper (Real Core Integration: 1...4)
             concurrencyStepper
@@ -411,115 +613,6 @@ struct NASHelperView: View {
         .padding(.vertical, 3)
         .background(palette.surface, in: Capsule())
         .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-    }
-
-    // MARK: - Byungki-Style Theme Button (500ms Long-Press Contract)
-
-    private var themeButton: some View {
-        Button {
-            if isLongPressActive {
-                isLongPressActive = false
-                return
-            }
-            cycleTheme()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: currentThemeID.iconName)
-                    .font(.caption.bold())
-                    .foregroundStyle(palette.accent)
-                Text(currentThemeID.displayName)
-                    .font(.caption.bold())
-                    .foregroundStyle(palette.text)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.border, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.5)
-                .onEnded { _ in
-                    isLongPressActive = true
-                    showingThemePicker = true
-                }
-        )
-        .accessibilityLabel("병기스타일 테마: \(currentThemeID.displayName) (누르면 \(currentThemeID.next.displayName), 길게 누르면 목록)")
-        .accessibilityValue(currentThemeID.displayName)
-        .help("테마 변경: 현재 \(currentThemeID.displayName) (클릭: 순환 변경, 500ms 길게 누르기 또는 우클릭: 목록 선택)")
-        .contextMenu {
-            themeMenuItems
-        }
-        .popover(isPresented: $showingThemePicker, arrowEdge: .bottom) {
-            themePickerPopover
-        }
-    }
-
-    private func cycleTheme() {
-        savedThemeRaw = currentThemeID.next.rawValue
-    }
-
-    @ViewBuilder
-    private var themeMenuItems: some View {
-        ForEach(ByungkiThemeID.allCases) { theme in
-            Button {
-                savedThemeRaw = theme.rawValue
-            } label: {
-                HStack {
-                    Text(theme.displayName)
-                    if currentThemeID == theme {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-        }
-    }
-
-    private var themePickerPopover: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("병기스타일 테마")
-                .font(.caption2.bold())
-                .foregroundStyle(palette.muted)
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-
-            Divider()
-
-            ForEach(ByungkiThemeID.allCases) { theme in
-                Button {
-                    savedThemeRaw = theme.rawValue
-                    showingThemePicker = false
-                    isLongPressActive = false
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: theme.iconName)
-                            .font(.caption)
-                            .frame(width: 16)
-                            .foregroundStyle(theme == currentThemeID ? palette.accent : palette.text2)
-
-                        Text(theme.displayName)
-                            .font(.caption)
-                            .foregroundStyle(palette.text)
-
-                        Spacer()
-
-                        if theme == currentThemeID {
-                            Image(systemName: "checkmark")
-                                .font(.caption.bold())
-                                .foregroundStyle(palette.accent)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(theme == currentThemeID ? palette.surface2 : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(6)
-        .frame(width: 160)
-        .background(palette.card)
     }
 
     // MARK: - Parallel Video Stepper (Read/Write coordinator.parallelVideoCount)
@@ -1119,8 +1212,10 @@ struct NASHelperView: View {
 
 struct NASHelperDetailsSheet: View {
     @ObservedObject var coordinator: NASHelperCoordinator
-    let palette: ByungkiPalette
     @Binding var isPresented: Bool
+    @ObservedObject private var theme = ByungkiThemeStore.shared
+
+    private var palette: ByungkiPalette { theme.palette }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1152,6 +1247,7 @@ struct NASHelperDetailsSheet: View {
             }
         }
         .frame(minWidth: 500, minHeight: 460)
+        .byungkiThemed(palette)
         .background(palette.bg)
     }
 
